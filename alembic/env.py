@@ -46,7 +46,8 @@ config = context.config
 
 # Interpret the config file for Python logging
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Keep the app's loggers alive when migrations run at API startup.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Set target metadata from our models (like Diesel schema)
 target_metadata = Base.metadata

@@ -1,5 +1,5 @@
 # Core FastAPI framework
-fastapi>=0.104.1
+fastapi==0.115.12  # 0.16x built-in telemetry crashes every request against our opentelemetry-api
 uvicorn[standard]>=0.24.0
 pydantic>=2.5.0
 websockets>=12.0  # WebSocket support for progress streaming
