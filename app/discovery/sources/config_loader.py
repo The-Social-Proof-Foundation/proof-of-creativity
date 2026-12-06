@@ -16,6 +16,7 @@ class SourceEntry:
     media_type: str = "image"
     title: str | None = None
     creator_x_handle: str | None = None
+    creator_tiktok_handle: str | None = None
     trust_score: float | None = None
 
 
@@ -60,6 +61,7 @@ def load_sources_config(path: Path | None = None) -> list[SourceConfig]:
                     media_type=str(entry.get("media_type") or "image"),
                     title=entry.get("title"),
                     creator_x_handle=entry.get("creator_x_handle"),
+                    creator_tiktok_handle=entry.get("creator_tiktok_handle"),
                     trust_score=entry.get("trust_score"),
                 )
             )

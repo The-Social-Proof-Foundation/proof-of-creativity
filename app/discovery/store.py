@@ -424,6 +424,7 @@ class DiscoveryStore:
             "external_source_url": asset["external_source_url"],
             "media_type": asset["media_type"],
             "creator_x_handle": candidate_handle or meta.get("creator_x_handle"),
+            "creator_tiktok_handle": meta.get("creator_tiktok_handle"),
             "creator_confidence": float(asset.get("creator_confidence") or 0),
             "creator_candidate_id": str(candidate_id) if candidate_id else None,
         }

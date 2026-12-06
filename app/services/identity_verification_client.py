@@ -178,6 +178,21 @@ class IdentityVerificationClient:
             beneficiary_id=body.get("beneficiary_id"),
         )
 
+    async def wallet_for_tiktok_username(self, username: str) -> str | None:
+        """Wallet holding the Verified TikTok badge for `username`, or None."""
+        if not self.enabled:
+            raise RuntimeError("MYSO_IDENTITY_VERIFICATION_URL is not configured")
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{self.base_url}/verification/tiktok/wallet",
+                params={"username": username},
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        wallet = body.get("wallet")
+        return str(wallet) if wallet and body.get("verified_tiktok_account") else None
+
     async def connect_for_poc_claim(
         self,
         *,

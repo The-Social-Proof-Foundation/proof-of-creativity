@@ -79,6 +79,7 @@ def _enrich_match_details(match_media_id: str, base: dict) -> dict:
             "discovery_asset_id": provenance.get("discovery_asset_id") or meta.get("discovery_asset_id"),
             "identity_hash": meta.get("identity_hash"),
             "creator_x_handle": meta.get("creator_x_handle"),
+            "creator_tiktok_handle": meta.get("creator_tiktok_handle"),
             "creator_candidate_id": meta.get("creator_candidate_id"),
             "creator_confidence": meta.get("creator_confidence"),
             "work_confidence": meta.get("work_confidence"),

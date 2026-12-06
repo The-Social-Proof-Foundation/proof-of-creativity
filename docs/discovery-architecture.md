@@ -19,7 +19,33 @@ Proof of Creativity owns the full off-network flow:
 | `DISCOVERY_SOURCES_CONFIG` | `config/discovery/sources.localnet.yaml` | Source registry |
 | `DISCOVERY_POLL_INTERVAL_SECONDS` | `30` | Scheduler poll interval |
 | `POC_USE_MANUAL_CURATED` | `1` (localnet) | Gate manual_curated adapter |
+| `DISCOVERY_TIKTOK_ENABLED` | `true` | Enable `tiktok` sources |
 | `POC_ACTIVE_EMBEDDING_VERSION` | `clip-vit-b32-v1` | Active embedding version for similarity search |
+
+## TikTok sources
+
+`adapter_type: tiktok` sources list TikTok video page URLs (`https://www.tiktok.com/@handle/video/<id>`).
+The page URL is the asset key; at embed time the worker resolves the current cover image through
+TikTok's public oEmbed endpoint and embeds that frame (the video is not downloaded, and signed CDN
+URLs are never stored). The creator handle comes from `creator_tiktok_handle` or the URL path.
+`manual_curated` entries can also set `creator_tiktok_handle`. Disable with `DISCOVERY_TIKTOK_ENABLED=0`.
+
+Payouts need no Move changes: on-chain off-network beneficiaries exist only for X, so a TikTok-sourced
+match is routed to the wallet that verified that TikTok account with myso-identity-verification
+(`GET /verification/tiktok/wallet`, wallet target kind 0). Unverified TikTok creators go to
+`needs_review` with `creator_tiktok_handle` on the event.
+
+```yaml
+- id: tiktok-curated
+  adapter_type: tiktok
+  domain: creative
+  content_kind: media
+  trust_score: 0.8
+  enabled: true
+  entries:
+    - url: https://www.tiktok.com/@creator/video/7301234567890123456
+      title: Original clip
+```
 
 ## Docker services
 

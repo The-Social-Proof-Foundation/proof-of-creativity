@@ -59,6 +59,7 @@ class DiscoveryWorker:
                 external_source_url=asset["external_source_url"],
                 media_type=asset["media_type"],
                 creator_x_handle=asset.get("creator_x_handle"),
+                creator_tiktok_handle=asset.get("creator_tiktok_handle"),
                 creator_confidence=float(asset.get("creator_confidence") or 0),
                 creator_candidate_id=asset.get("creator_candidate_id"),
             )

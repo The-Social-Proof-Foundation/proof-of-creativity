@@ -35,6 +35,7 @@ class EmbeddingContext:
     embedding_version: str = field(default_factory=default_embedding_version)
     embedding_dimension: int = field(default_factory=default_embedding_dimension)
     creator_x_handle: str | None = None
+    creator_tiktok_handle: str | None = None
     creator_confidence: float = 0.0
     identity_hash: str | None = None
     work_confidence: float = 0.0
@@ -54,6 +55,8 @@ class EmbeddingContext:
             meta["identity_hash"] = self.identity_hash
         if self.creator_x_handle:
             meta["creator_x_handle"] = self.creator_x_handle
+        if self.creator_tiktok_handle:
+            meta["creator_tiktok_handle"] = self.creator_tiktok_handle
         if self.creator_candidate_id:
             meta["creator_candidate_id"] = self.creator_candidate_id
         if self.creator_confidence:
@@ -81,12 +84,14 @@ def discovered_context(
     creator_confidence: float = 0.0,
     identity_hash: str | None = None,
     creator_candidate_id: str | None = None,
+    creator_tiktok_handle: str | None = None,
 ) -> EmbeddingContext:
     return EmbeddingContext(
         corpus_scope="discovered",
         discovery_asset_id=discovery_asset_id,
         embedding_version=embedding_version or default_embedding_version(),
         creator_x_handle=creator_x_handle,
+        creator_tiktok_handle=creator_tiktok_handle,
         creator_confidence=creator_confidence,
         identity_hash=identity_hash,
         creator_candidate_id=creator_candidate_id,

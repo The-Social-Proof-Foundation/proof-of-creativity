@@ -14,6 +14,7 @@ from app.db.discovery_repository import ProvenanceHitRepository
 from app.db.oracle_repository import ConfigCacheRepository, MediaPostLinkRepository
 from app.discovery.confidence import passes_off_network_thresholds
 from app.discovery.store import DiscoveryStore
+from app.discovery.tiktok import verified_wallet_for_tiktok_handle
 from app.models.similarity import MediaMatch
 from app.services.analysis.media_fetcher import download_media
 from app.services.analysis.scoring import similarity_float_to_u64_percent
@@ -56,6 +57,7 @@ class AnalysisResult:
     creator_confidence: float = 0.0
     discovery_asset_id: str | None = None
     matched_x_handle: str | None = None
+    matched_tiktok_handle: str | None = None
 
 
 class AnalysisService:
@@ -151,6 +153,7 @@ class AnalysisService:
             creator_confidence = 0.0
             discovery_asset_id = None
             matched_x_handle = None
+            matched_tiktok_handle = None
 
             discovered_match = _select_discovered_match(matches)
             details = (discovered_match.match_details or {}) if discovered_match else {}
@@ -159,9 +162,15 @@ class AnalysisService:
                 creator_confidence = float(details.get("creator_confidence") or 0.0)
                 discovery_asset_id = details.get("discovery_asset_id")
                 matched_x_handle = details.get("creator_x_handle")
+                matched_tiktok_handle = details.get("creator_tiktok_handle")
                 identity_hash = details.get("identity_hash")
 
             creator_candidate_id = details.get("creator_candidate_id")
+
+            # A TikTok original with no X identity: pay the creator's verified wallet directly
+            # (on-chain off-network beneficiaries exist only for X). Unverified → review below.
+            if highest > 0 and not creator and not identity_hash and matched_tiktok_handle:
+                creator = await verified_wallet_for_tiktok_handle(matched_tiktok_handle)
 
             if highest > 0 and not creator:
                 if passes_off_network_thresholds(
@@ -230,6 +239,7 @@ class AnalysisService:
                 creator_confidence=creator_confidence,
                 discovery_asset_id=str(discovery_asset_id) if discovery_asset_id else None,
                 matched_x_handle=matched_x_handle,
+                matched_tiktok_handle=matched_tiktok_handle,
             )
             if needs_review:
                 await event_bus.publish(
@@ -239,6 +249,7 @@ class AnalysisService:
                         "post_id": post_id,
                         "reason": "unresolvable_creator",
                         "discovery_asset_id": discovery_asset_id,
+                        "creator_tiktok_handle": matched_tiktok_handle,
                         "work_confidence": work_confidence,
                         "creator_confidence": creator_confidence,
                     },

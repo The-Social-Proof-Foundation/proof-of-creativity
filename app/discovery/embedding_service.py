@@ -14,6 +14,7 @@ from app.core.utils import cleanup_temp_file
 from app.discovery.confidence import cold_start_work_confidence
 from app.discovery.context import discovered_context
 from app.discovery.identity import resolve_identity_hash
+from app.discovery.tiktok import is_tiktok_url, resolve_embed_media_url
 from app.services.analysis.media_fetcher import download_media
 from app.services.media_similarity import (
     detect_audio_similarity,
@@ -99,6 +100,7 @@ async def embed_discovered_asset(
     creator_x_handle: str | None = None,
     creator_confidence: float = 0.0,
     creator_candidate_id: str | None = None,
+    creator_tiktok_handle: str | None = None,
 ) -> EmbedResult:
     code = _media_type_code(media_type)
     identity_hash = resolve_identity_hash(creator_x_handle)
@@ -109,10 +111,14 @@ async def embed_discovered_asset(
         creator_confidence=creator_confidence,
         identity_hash=identity_hash,
         creator_candidate_id=creator_candidate_id,
+        creator_tiktok_handle=creator_tiktok_handle,
     )
     media_id = f"disc_{uuid.uuid4()}"
     try:
-        path, _content_type = await download_media(external_source_url)
+        fetch_url = external_source_url
+        if is_tiktok_url(external_source_url):
+            fetch_url = await resolve_embed_media_url(external_source_url)
+        path, _content_type = await download_media(fetch_url)
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         logger.warning(
