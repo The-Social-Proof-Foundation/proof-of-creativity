@@ -1,5 +1,5 @@
-# Multi-stage build for PoC oracle (Python 3.10 — matches production/Railway)
-FROM python:3.10-slim AS builder
+# Multi-stage build for PoC oracle (Python 3.13)
+FROM python:3.13-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
@@ -9,10 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY requirements.txt requirements-blockchain.txt ./
-RUN pip install --no-cache-dir --user -r requirements.txt \
-    && pip install --no-cache-dir --user -r requirements-blockchain.txt
+# One install so the resolver sees both files (protobuf 7 must suit the Google client libs too).
+RUN pip install --no-cache-dir --user -r requirements.txt -r requirements-blockchain.txt
 
-FROM python:3.10-slim
+FROM python:3.13-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \

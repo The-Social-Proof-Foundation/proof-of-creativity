@@ -323,6 +323,7 @@ def build_composition_submission(
     reasoning: str | None = None,
     evidence_urls: list[str] | None = None,
     spt_pool_id: str | None = None,
+    owner: str | None = None,
 ) -> Any:
     """Delegate to composition_submission for post-level Move args."""
     from app.services.composition_submission import (
@@ -350,4 +351,5 @@ def build_composition_submission(
         reasoning=reasoning,
         evidence_urls=evidence_urls,
         spt_pool_id=spt_pool_id,
+        owner=owner,
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 
 import structlog
@@ -15,7 +16,6 @@ from app.db.oracle_repository import (
     ChainPostRepository,
     CompositionAnalysisRepository,
     ConfigCacheRepository,
-    DetectedRelationshipRepository,
     DerivativeEdgeRepository,
     FingerprintObservationRepository,
     JobRepository,
@@ -29,7 +29,7 @@ from app.discovery.store import DiscoveryStore
 from app.network_config import get_settings, load_network_profile
 from app.services.analysis.media_fetcher import MediaNotReadyError
 from app.services.analysis.pipeline import AnalysisService
-from app.services.decision_engine import DecisionEngine
+from app.services.decision_engine import DecisionEngine, addresses_equal, post_owner, redirect_share_bps
 from app.services.dripdrop_video_client import extract_asset_id_from_hls, get_dripdrop_video_client
 from app.services.events import event_bus
 from app.services.proof_bundle import ProofBundleService
@@ -39,7 +39,7 @@ from app.services.poc_submission import build_composition_submission
 from app.services.composition_submission import (
     AssetVersionInput,
     USAGE_SOCIAL_POST,
-    build_analyze_post_composition_move_call,
+    build_attach_and_analyze_calls,
 )
 from app.services.media_asset_submission import (
     ASSET_KIND_SOUND_RECORDING,
@@ -57,16 +57,13 @@ from app.services.media_asset_submission import (
 from app.services.source_access import fetch_audio_source
 from app.services.standalone_audio_resolution import (
     fetch_and_analyze_standalone_audio,
-    requires_relationship_review,
 )
 from app.services.derivative_graph_submission import (
     ParentEdgeInput,
     PendingAssetInput,
-    PROPOSAL_STATUS_PENDING,
     build_derivative_finalize_ptb,
     build_materialize_initial_resolved_policy_move_call,
     build_original_finalize_ptb,
-    build_propose_detected_relationship_move_call,
 )
 from app.services.post_enforcement_submission import (
     MEDIA_COMPONENT_AUDIO,
@@ -111,13 +108,12 @@ from app.services.indexer_graphql_client import (
 )
 from app.services.poc_utils import (
     DERIVATIVE_TARGET_WALLET,
+    similarity_float_to_u64_percent,
     truncate_evidence_urls,
     truncate_reasoning,
 )
 
 logger = structlog.get_logger()
-
-PENDING_FIRST_SIMILARITY_BPS = int(os.getenv("POC_PENDING_SIMILARITY_BPS", "8500"))
 
 POC_GOV_POLL_INTERVAL_SECS = int(os.getenv("POC_GOVERNANCE_POLL_INTERVAL_SECS", "30"))
 POC_GOV_IMPLEMENT_ENABLED = os.getenv("POC_GOVERNANCE_IMPLEMENT_ENABLED", "true").lower() in (
@@ -130,8 +126,63 @@ POC_POST_REFRESH_AFTER_RIGHTS = os.getenv(
 ).lower() in ("1", "true", "yes")
 
 
-def _pending_first_enabled() -> bool:
-    return os.getenv("POC_PENDING_FIRST_ENABLED", "").lower() in ("1", "true", "yes")
+# proof_of_creativity::EDisputeInProgress — composition is frozen while a staked dispute votes.
+_DISPUTE_IN_PROGRESS_ABORT = re.compile(
+    r'Identifier\("proof_of_creativity"\).*?\},\s*34\)', re.S
+)
+
+
+class CompositionDeferredForDispute(Exception):
+    """Re-run once the post's PoCDisputeResolvedEvent arrives (grpc_sync releases the job)."""
+
+    def __init__(self, post_id: str, payload: dict) -> None:
+        super().__init__(f"composition for {post_id} deferred until its PoC dispute resolves")
+        self.post_id = post_id
+        self.payload = payload
+
+
+class RequeueJob(Exception):
+    """Return the job to pending with an updated payload (e.g. clips still waiting to register)."""
+
+    def __init__(self, reason: str, payload: dict, delay_seconds: int = 60) -> None:
+        super().__init__(reason)
+        self.payload = payload
+        self.delay_seconds = delay_seconds
+
+
+def _tx_failure(tx: dict) -> str | None:
+    """On-chain aborts come back from execute as success=True with effects status 'failure'."""
+    status = tx.get("status") or {}
+    if isinstance(status, dict) and status.get("status") == "failure":
+        return str(status.get("error") or "transaction failed")
+    return None
+
+
+def _is_dispute_in_progress_abort(error: str) -> bool:
+    return bool(_DISPUTE_IN_PROGRESS_ABORT.search(error or ""))
+
+
+def _move_option_id(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, list):
+        return str(value[0]) if value else None
+    if isinstance(value, dict):
+        for key in ("vec", "Some", "id"):
+            if key in value:
+                return _move_option_id(value[key])
+        if isinstance(value.get("fields"), dict):
+            return _move_option_id(value["fields"])
+    return None
+
+
+def _first_address(values) -> str | None:
+    for v in values or []:
+        if v:
+            return str(v)
+    return None
 
 
 def _is_media_not_ready(exc: BaseException) -> bool:
@@ -163,7 +214,6 @@ class OracleWorker:
         self.composition_records = CompositionAnalysisRepository()
         self.pending_assets = PendingDerivativeAssetRepository()
         self.derivative_edges = DerivativeEdgeRepository()
-        self.detected_relationships = DetectedRelationshipRepository()
         self.post_enforcement = PostEnforcementSnapshotRepository()
         self.rights_bundles = MediaAssetRightsBundleRepository()
 
@@ -212,6 +262,22 @@ class OracleWorker:
                 else:
                     await self._process_analyze(job)
                 self.jobs.complete(job_id, "completed", result=job_result)
+            except CompositionDeferredForDispute as exc:
+                logger.info("Composition deferred for open PoC dispute", job_id=job_id, post_id=exc.post_id)
+                self.jobs.defer_for_dispute(job_id, payload=exc.payload)
+                return
+            except RequeueJob as exc:
+                if attempts < max_retries:
+                    logger.info("Requeueing job", job_id=job_id, reason=str(exc), attempts=attempts)
+                    self.jobs.requeue(
+                        job_id,
+                        error=str(exc),
+                        delay_seconds=exc.delay_seconds,
+                        payload=exc.payload,
+                    )
+                else:
+                    self.jobs.complete(job_id, "failed", str(exc))
+                return
             except Exception as exc:
                 if job_type not in {"claim_beneficiary", "resolve_media_asset", "resolve_post_media"} and _is_media_not_ready(exc) and attempts < max_retries:
                     # Exponential backoff: 15s, 30s, 60s, … capped at 120s
@@ -246,7 +312,48 @@ class OracleWorker:
                     },
                 )
 
+    async def _resolve_legacy_analyze_job(self, job: dict) -> bool:
+        """Old analyze jobs call a removed entry. Register the clip when the post has commitments."""
+        from app.chain.event_parser import parse_post_media_clips
+
+        post_id = str(job.get("post_id") or "")
+        media_url = str(job.get("media_url") or "")
+        if not post_id or not self.submitter.client:
+            return False
+        fields, err = self.submitter.client.fetch_post_fields(post_id)
+        if err or not fields:
+            return False
+        metadata = fields.get("metadata_json")
+        if isinstance(metadata, dict):
+            metadata = metadata.get("Some") or metadata.get("fields")
+        clips = parse_post_media_clips(
+            [media_url] if media_url else [],
+            [int(job.get("media_type") or 1)],
+            metadata if isinstance(metadata, str) else None,
+        )
+        if not clips:
+            return False
+        owner = fields.get("owner")
+        if isinstance(owner, dict):
+            owner = owner.get("id") or owner.get("bytes")
+        await self._process_resolve_post_media(
+            {
+                "post_id": post_id,
+                "payload": {
+                    "post_id": post_id,
+                    "clips": clips,
+                    "existing_media_asset_ids": [],
+                    "submitter": str(owner or ""),
+                    "media_urls": [media_url] if media_url else [],
+                    "spt_id": fields.get("spt_id"),
+                },
+            }
+        )
+        return True
+
     async def _process_analyze(self, job: dict) -> None:
+        if await self._resolve_legacy_analyze_job(job):
+            return
         post_id = job["post_id"]
         media_url = job.get("media_url") or ""
         media_index = int(job.get("media_index") or 0)
@@ -414,7 +521,7 @@ class OracleWorker:
             )
 
     async def _process_resolve_post_media(self, job: dict) -> None:
-        """Post-first path: submit resolution for each unresolved clip, then compose."""
+        """Post-first path: register each clip, then attach + analyze in one transaction."""
         payload = job.get("payload") or {}
         if isinstance(payload, str):
             import json
@@ -442,6 +549,7 @@ class OracleWorker:
             raise ValueError("resolve_post_media requires post_id and fingerprint/content commitments")
 
         resolved_ids: list[str] = []
+        unresolved = 0
         from app.chain.ptb_builder import extract_created_object_id, extract_event_field
 
         for clip in clips:
@@ -462,56 +570,58 @@ class OracleWorker:
             if not fp_hex or not content_hex:
                 raise ValueError("resolve_post_media requires post_id and fingerprint/content commitments")
 
-            submit_mc = build_submit_media_resolution_move_call(
-                content_commitment=bytes.fromhex(content_hex),
-                observed_fingerprint_commitment=bytes.fromhex(fp_hex),
-                media_type=media_type,
-            )
-            submit_tx = self.submitter.submit_move_call(submit_mc)
-            request_id = extract_event_field(submit_tx, "MediaResolutionRequestedEvent", "request_id")
-            if not request_id:
-                request_id = extract_created_object_id(submit_tx)
-            if not request_id:
-                raise ValueError("resolve_post_media: could not parse MediaResolutionRequestedEvent.request_id")
-
             clip_payload = dict(payload)
             clip_payload.update(clip)
-            resolved_asset_id = await self._finalize_media_resolution(
-                request_id=request_id,
-                fp_hex=fp_hex,
-                content_hex=content_hex,
-                media_type=media_type,
-                submitter=submitter,
-                payload=clip_payload,
-            )
+            try:
+                request_id = str(clip.get("request_id") or "")
+                if not request_id:
+                    submit_mc = build_submit_media_resolution_move_call(
+                        content_commitment=bytes.fromhex(content_hex),
+                        observed_fingerprint_commitment=bytes.fromhex(fp_hex),
+                        media_type=media_type,
+                    )
+                    submit_tx = self.submitter.submit_move_call(submit_mc)
+                    request_id = extract_event_field(submit_tx, "MediaResolutionRequestedEvent", "request_id")
+                    if not request_id:
+                        request_id = extract_created_object_id(submit_tx)
+                    if not request_id:
+                        raise ValueError(
+                            "resolve_post_media: could not parse MediaResolutionRequestedEvent.request_id"
+                        )
+                    # A retry must reuse the request rather than open a second one.
+                    clip["request_id"] = request_id
+                resolved_asset_id = await self._finalize_media_resolution(
+                    request_id=request_id,
+                    fp_hex=fp_hex,
+                    content_hex=content_hex,
+                    media_type=media_type,
+                    submitter=submitter,
+                    payload=clip_payload,
+                )
+            except Exception as exc:
+                if not _is_media_not_ready(exc):
+                    raise
+                unresolved += 1
+                logger.info("Clip not ready to register; composing without it", post_id=post_id, error=str(exc))
+                continue
             if not resolved_asset_id:
                 raise ValueError(f"resolve_post_media: finalize produced no asset id for post {post_id}")
+            # Recorded so a deferred or requeued run skips registration for this clip.
+            clip["media_asset_id"] = str(resolved_asset_id)
             if resolved_asset_id not in resolved_ids:
                 resolved_ids.append(str(resolved_asset_id))
 
-        existing = [str(a) for a in (payload.get("existing_media_asset_ids") or []) if a]
-        media_asset_ids = existing + [a for a in resolved_ids if a not in existing]
-        if not media_asset_ids:
-            raise ValueError(f"resolve_post_media: finalize produced no asset id for post {post_id}")
-
-        job_id = self.jobs.enqueue(
-            self.network,
-            post_id,
-            job_type="analyze_composition",
-            payload={
-                "media_asset_ids": media_asset_ids,
-                "spt_id": payload.get("spt_id"),
-                "tx_digest": payload.get("tx_digest"),
-                "platform_id": payload.get("platform_id"),
-            },
-        )
-        logger.info(
-            "Enqueued analyze_composition after resolve_post_media",
-            network=self.network,
-            post_id=post_id,
-            asset_id=media_asset_ids[0],
-            job_id=job_id,
-        )
+        payload["clips"] = clips
+        if resolved_ids or payload.get("existing_media_asset_ids"):
+            await self._compose_post(
+                post_id=post_id,
+                payload=payload,
+                attach_ids=resolved_ids,
+                unresolved_count=unresolved,
+            )
+        if unresolved:
+            # The late clip goes through the same attach + analyze transaction on the next run.
+            raise RequeueJob(f"{unresolved} clip(s) still waiting on registration", payload, delay_seconds=60)
 
     async def _finalize_media_resolution(
         self,
@@ -524,29 +634,6 @@ class OracleWorker:
         payload: dict,
     ) -> str:
         """Run finalize_media_asset for a resolution request; return canonical MediaAsset.id."""
-        if _pending_first_enabled() and media_type != 3:
-            await self._process_resolve_media_asset_pending_first(
-                request_id=request_id,
-                fp_hex=fp_hex,
-                content_hex=content_hex,
-                media_type=media_type,
-                submitter=submitter,
-                payload=payload,
-            )
-            pending = self.pending_assets.find_by_request(self.network, request_id) or {}
-            child_id = pending.get("child_asset_id")
-            if child_id:
-                return str(child_id)
-            pending_id = pending.get("pending_id")
-            if pending_id:
-                row = self.pending_assets.get(self.network, str(pending_id)) or {}
-                if row.get("child_asset_id"):
-                    return str(row["child_asset_id"])
-            asset = self.media_assets.find_by_fingerprint(self.network, fp_hex)
-            if asset:
-                return str(asset["asset_id"])
-            return str(request_id)
-
         existing_asset_id = self.fingerprint_obs.find_asset_for_fingerprint(self.network, fp_hex)
         if not existing_asset_id:
             existing = self.media_assets.find_by_fingerprint(self.network, fp_hex)
@@ -555,6 +642,20 @@ class OracleWorker:
         link_existing = existing_asset_id
         originality = ORIGINALITY_DERIVATIVE if link_existing else ORIGINALITY_ORIGINAL
         lineage = link_existing if link_existing else None
+        corpus_media_id: str | None = None
+        embedded_audio_only = False
+
+        if not link_existing:
+            # Near-duplicates (re-encode, crop, screen recording) become derivatives of the
+            # earliest registered match; the original's owner can dispute afterwards.
+            similar_parent, corpus_media_id, embedded_audio_only = await self._match_registered_asset(
+                media_type=media_type,
+                submitter=submitter,
+                payload=payload,
+            )
+            if similar_parent:
+                originality = ORIGINALITY_DERIVATIVE
+                lineage = similar_parent
 
         if link_existing:
             existing_rights = self.media_assets.get(self.network, str(link_existing)) or {}
@@ -591,6 +692,9 @@ class OracleWorker:
         )
         move_call = build_finalize_media_asset_move_call(resolution)
         tx = self.submitter.submit_finalize_media_asset(move_call)
+        failure = _tx_failure(tx)
+        if failure:
+            raise RuntimeError(f"finalize_media_asset failed: {failure}")
         tx_digest = tx.get("tx_hash")
 
         from app.chain.ptb_builder import extract_created_object_id, extract_media_asset_resolved_id
@@ -625,10 +729,21 @@ class OracleWorker:
             )
             return str(resolved_asset_id)
 
-        # Original works must expose a resolved policy before product use is allowed.
-        self.submitter.submit_move_call(
-            build_materialize_initial_resolved_policy_move_call(str(resolved_asset_id))
-        )
+        # The new shared asset is not readable on the fullnode for a moment after creation.
+        materialize = build_materialize_initial_resolved_policy_move_call(str(resolved_asset_id))
+        last_error: Exception | None = None
+        for _ in range(5):
+            try:
+                self.submitter.submit_move_call(materialize)
+                last_error = None
+                break
+            except RuntimeError as exc:
+                if "unable to fetch object" not in str(exc):
+                    raise
+                last_error = exc
+                await asyncio.sleep(1)
+        if last_error:
+            raise last_error
         claim_creators = [
             c["claimant"]
             for c in rights_payload.get("claims", [])
@@ -665,6 +780,8 @@ class OracleWorker:
                 "linked_existing": bool(link_existing),
                 "resolve_tx_digest": tx_digest,
                 "request_id": request_id,
+                "corpus_media_id": corpus_media_id,
+                "metadata": {"embedded_audio_only": embedded_audio_only} if lineage else {},
             },
         )
         await event_bus.publish(
@@ -678,6 +795,99 @@ class OracleWorker:
             },
         )
         return str(resolved_asset_id)
+
+    def _poc_thresholds(self) -> tuple[int, int, int]:
+        cfg = None
+        try:
+            cfg = self.config_cache.get(self.network)
+        except Exception:
+            cfg = None
+        if not cfg:
+            cfg = self.submitter.get_poc_config()
+        return (
+            int(cfg.get("image_threshold") or 95),
+            int(cfg.get("video_threshold") or 95),
+            int(cfg.get("audio_threshold") or 95),
+        )
+
+    def _parent_post_asset_ids(self, parent_post_id: str | None) -> set[str]:
+        if not parent_post_id:
+            return set()
+        if self.submitter.client:
+            fields, err = self.submitter.client.fetch_post_fields(parent_post_id)
+            if fields and not err and isinstance(fields.get("media_asset_ids"), list):
+                return {str(a) for a in fields["media_asset_ids"] if a}
+        row = self.posts.get(self.network, parent_post_id) or {}
+        return {str(a) for a in (row.get("media_asset_ids") or []) if a}
+
+    async def _match_registered_asset(
+        self,
+        *,
+        media_type: int,
+        submitter: str,
+        payload: dict,
+    ) -> tuple[str | None, str | None, bool]:
+        """Similarity search at registration → (lineage parent asset, corpus media_id, embedded-audio-only).
+
+        A match only counts when it maps to a registered MediaAsset (off-network corpus can't
+        be a lineage parent) and scores at or above the on-chain threshold for its media type.
+        Assets on a quote repost's parent post win, then the earliest registered.
+        """
+        precomputed = payload.get("_registration_similarity")
+        if isinstance(precomputed, dict):
+            corpus_media_id = precomputed.get("media_id")
+            candidates = [(str(m), int(score)) for m, score in precomputed.get("matches") or []]
+            embedded = False
+        else:
+            media_url = str(payload.get("url") or "")
+            if not media_url:
+                urls = payload.get("media_urls") or []
+                media_url = str(urls[0]) if urls else ""
+            if not media_url:
+                return None, None, False
+            result = await self.analysis.analyze(
+                self.network,
+                str(payload.get("post_id") or ""),
+                media_url,
+                int(payload.get("index") or 0),
+                media_type,
+                creator_wallet_address=submitter or None,
+                platform_id=payload.get("platform_id"),
+            )
+            corpus_media_id = result.media_id
+            candidates = [
+                (m.media_id, similarity_float_to_u64_percent(m.similarity_score)) for m in result.matches
+            ]
+            embedded = bool(result.embedded_audio_only_derivative)
+
+        image_thr, video_thr, audio_thr = self._poc_thresholds()
+        if media_type == 3 or embedded:
+            threshold = audio_thr
+        elif media_type == 2:
+            threshold = video_thr
+        else:
+            threshold = image_thr
+
+        own_corpus = str(corpus_media_id) if corpus_media_id else ""
+        parent_assets = self._parent_post_asset_ids(payload.get("parent_post_id"))
+        best_key = None
+        best_asset: str | None = None
+        for media_id, score in candidates:
+            if score < threshold:
+                continue
+            # This upload's own corpus row is not a parent. An earlier asset from the
+            # same wallet still is: posting the same picture again is a copy.
+            if own_corpus and media_id == own_corpus:
+                continue
+            row = self.media_assets.find_by_corpus_media_id(self.network, media_id)
+            if not row:
+                continue
+            asset_id = str(row["asset_id"])
+            key = (0 if asset_id in parent_assets else 1, str(row.get("registered_at") or ""))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_asset = asset_id
+        return best_asset, (str(corpus_media_id) if corpus_media_id else None), embedded and bool(best_asset)
 
     async def _process_resolve_media_asset(self, job: dict) -> None:
         payload = job.get("payload") or {}
@@ -716,9 +926,10 @@ class OracleWorker:
                 content_commitment_hex=content_hex,
                 observed_fingerprint_commitment_hex=fp_hex,
             )
-            known_exact = self.fingerprint_obs.find_asset_for_fingerprint(self.network, fp_hex)
-            if not known_exact and requires_relationship_review(analysis):
-                raise ValueError("standalone audio resembles existing work and requires rights review")
+            payload["_registration_similarity"] = {
+                "media_id": analysis.media_id,
+                "matches": list(analysis.match_scores),
+            }
             owner = str(source_access.get("ownerWalletAddress") or "")
             if owner and owner != submitter:
                 raise ValueError("audio source owner does not match chain submitter")
@@ -734,122 +945,6 @@ class OracleWorker:
             media_type=media_type,
             submitter=submitter,
             payload=payload,
-        )
-
-    async def _process_resolve_media_asset_pending_first(
-        self,
-        *,
-        request_id: str,
-        fp_hex: str,
-        content_hex: str,
-        media_type: int,
-        submitter: str,
-        payload: dict,
-    ) -> None:
-        content_bytes = bytes.fromhex(content_hex) if content_hex else b""
-        pending_input = PendingAssetInput(
-            content_commitment=content_bytes,
-            media_type=media_type,
-        )
-        recipe = build_original_finalize_ptb(pending_input)
-        tx = self.submitter.submit_ptb(recipe.to_dict()["steps"])
-        tx_digest = tx.get("tx_hash")
-        created = tx.get("created_objects") or {}
-        pending_id = created.get(0) or request_id
-        child_asset_id = created.get(len(recipe.steps) - 1)
-
-        from app.chain.ptb_builder import extract_created_object_id, extract_media_asset_resolved_id
-
-        resolved_from_event = extract_media_asset_resolved_id(tx) or extract_created_object_id(tx)
-        if resolved_from_event:
-            child_asset_id = resolved_from_event
-
-        canonical_parent = self.fingerprint_obs.find_asset_for_fingerprint(self.network, fp_hex)
-        if not canonical_parent:
-            existing = self.media_assets.find_by_fingerprint(self.network, fp_hex)
-            canonical_parent = str(existing["asset_id"]) if existing else None
-
-        if canonical_parent:
-            similarity_bps = int(payload.get("similarity_bps") or PENDING_FIRST_SIMILARITY_BPS)
-            config_id = os.getenv("MYSO_POC_CONFIG_ID", "")
-            if config_id:
-                propose_mc = build_propose_detected_relationship_move_call(
-                    config_id=config_id,
-                    accused_pending_id=pending_id,
-                    original_asset_id=canonical_parent,
-                    similarity_bps=similarity_bps,
-                    evidence_commitment=content_bytes or None,
-                )
-                propose_tx = self.submitter.submit_move_call(propose_mc)
-                proposal_id = str(propose_tx.get("tx_hash") or pending_id)
-                self.detected_relationships.upsert(
-                    self.network,
-                    {
-                        "proposal_id": proposal_id,
-                        "accused_pending_id": pending_id,
-                        "original_asset_id": canonical_parent,
-                        "similarity_bps": similarity_bps,
-                        "status": PROPOSAL_STATUS_PENDING,
-                        "tx_digest": propose_tx.get("tx_hash"),
-                    },
-                )
-
-        self.pending_assets.upsert(
-            self.network,
-            {
-                "pending_id": pending_id,
-                "request_id": request_id,
-                "content_commitment": content_hex,
-                "fingerprint_commitment": fp_hex,
-                "media_type": media_type,
-                "creator": submitter,
-                "status": "finalized" if child_asset_id else "pending",
-                "finalize_tx_digest": tx_digest,
-                "child_asset_id": child_asset_id,
-            },
-        )
-
-        resolved_asset_id = child_asset_id or pending_id
-        rights_payload = verified_visual_registration_rights(
-            submitter=submitter,
-            content_commitment_hex=content_hex,
-            fingerprint_commitment_hex=fp_hex,
-        )
-        self.fingerprint_obs.record(
-            self.network,
-            {
-                "fingerprint_commitment": fp_hex,
-                "content_commitment": content_hex,
-                "media_asset_id": resolved_asset_id,
-                "request_id": request_id,
-                "media_type": media_type,
-                "submitter": submitter,
-            },
-        )
-        self.media_assets.upsert(
-            self.network,
-            {
-                "asset_id": resolved_asset_id,
-                "content_commitment": content_hex,
-                "fingerprint_commitment": fp_hex,
-                "media_type": media_type,
-                "originality_status": ORIGINALITY_ORIGINAL,
-                "pending_id": pending_id,
-                "rights_json": rights_payload,
-                "resolve_tx_digest": tx_digest,
-                "request_id": request_id,
-            },
-        )
-        await event_bus.publish(
-            "media_asset.resolved",
-            {
-                "network": self.network,
-                "request_id": request_id,
-                "pending_id": pending_id,
-                "asset_id": resolved_asset_id,
-                "tx_digest": tx_digest,
-                "pending_first": True,
-            },
         )
 
     async def _process_finalize_derivative(self, job: dict) -> None:
@@ -1316,45 +1411,99 @@ class OracleWorker:
             import json
 
             payload = json.loads(payload)
+        await self._compose_post(post_id=post_id, payload=payload, attach_ids=[], unresolved_count=0)
 
-        media_asset_ids = payload.get("media_asset_ids") or []
+    def _post_media_asset_ids(self, post_id: str, payload: dict) -> list[str]:
+        """The post's on-chain asset list; the analysis must match it exactly, in order."""
+        if self.submitter.client:
+            fields, err = self.submitter.client.fetch_post_fields(post_id)
+            if fields and not err and isinstance(fields.get("media_asset_ids"), list):
+                return [str(a) for a in fields["media_asset_ids"] if a]
+        ids = payload.get("existing_media_asset_ids")
+        if ids is None:
+            ids = payload.get("media_asset_ids")
+        if ids is None:
+            ids = (self.posts.get(self.network, post_id) or {}).get("media_asset_ids")
+        return [str(a) for a in (ids or []) if a]
+
+    def _load_composition_asset(self, asset_id: str) -> dict:
+        """Oracle row merged with the on-chain MediaAsset (chain wins for versions and lineage)."""
+        row = self.media_assets.get(self.network, asset_id) or {}
+        chain: dict = {}
+        if self.submitter.client:
+            fields, err = self.submitter.client.fetch_post_fields(asset_id)
+            chain = fields if fields and not err else {}
+        if not row and not chain:
+            raise ValueError(f"media asset {asset_id} not found in the oracle store or on chain")
+
+        def pick(key: str, default):
+            value = chain.get(key)
+            if value is None:
+                value = row.get(key)
+            return default if value is None else value
+
+        license_bps = None
+        for rel in chain.get("derivative_relationships") or []:
+            fields = rel.get("fields", rel) if isinstance(rel, dict) else {}
+            if fields.get("parent_share_bps") is not None:
+                license_bps = int(fields["parent_share_bps"])
+                break
+        metadata = row.get("metadata") or {}
+        lineage = _move_option_id(chain.get("lineage_parent_id")) if chain else row.get("lineage_parent_id")
+        return {
+            "asset_id": asset_id,
+            "media_type": int(pick("media_type", 1)),
+            "rights_version": int(pick("rights_version", 1)),
+            "economics_version": int(pick("economics_version", 1)),
+            "authorization_version": int(pick("authorization_version", 1)),
+            "originality_status": int(pick("originality_status", ORIGINALITY_ORIGINAL)),
+            "lineage_parent_id": lineage,
+            "creators": list(pick("creators", []) or []),
+            "beneficiaries": list(pick("beneficiaries", []) or []),
+            "rights_json": row.get("rights_json") or {},
+            "license_compensation_bps": license_bps,
+            "embedded_audio_only": bool(metadata.get("embedded_audio_only")),
+        }
+
+    async def _compose_post(
+        self,
+        *,
+        post_id: str,
+        payload: dict,
+        attach_ids: list[str],
+        unresolved_count: int,
+    ) -> None:
         media_asset_roles = payload.get("media_asset_roles") or {}
         audio_edit_recipe = payload.get("audio_edit_recipe")
-        if not media_asset_ids:
-            post_row = self.posts.get(self.network, post_id) or {}
-            media_asset_ids = post_row.get("media_asset_ids") or []
+
+        onchain_ids = self._post_media_asset_ids(post_id, payload)
+        attach = [a for a in attach_ids if a not in onchain_ids]
+        media_asset_ids = onchain_ids + attach
         if not media_asset_ids:
             raise ValueError("analyze_composition requires media_asset_ids")
 
         await event_bus.publish(
             "post.analysis.started",
-            {"network": self.network, "post_id": post_id, "job_id": str(job["id"]), "mode": "composition"},
+            {"network": self.network, "post_id": post_id, "mode": "composition"},
         )
         self.posts.update_status(self.network, post_id, analysis_status="analyzing")
 
         post = self.posts.get(self.network, post_id) or {"post_id": post_id}
-        media_urls = post.get("media_urls") or []
-        if isinstance(media_urls, str):
-            media_urls = [media_urls]
+        owner = post_owner(post) or (str(payload.get("submitter") or "") or None)
+        cfg = self.submitter.get_poc_config()
+        self.config_cache.set(self.network, cfg)
 
         asset_inputs: list[AssetVersionInput] = []
         manifest_entries: list[AssetVersionInput] = []
+        usage_classes: dict[str, int] = {}
+        media_types: dict[str, int] = {}
         contains_derivatives = False
-        contains_unresolved = False
         reasoning_parts: list[str] = []
         evidence: list[str] = []
-        derivative_target = DERIVATIVE_TARGET_WALLET
 
         for idx, asset_id in enumerate(media_asset_ids):
-            asset_id = str(asset_id)
-            row = self.media_assets.get(self.network, asset_id)
-            if not row:
-                contains_unresolved = True
-                reasoning_parts.append(f"asset {asset_id} unresolved")
-                continue
-
-            rights = row.get("rights_json") or {}
-            media_type = int(row.get("media_type") or 1)
+            state = self._load_composition_asset(asset_id)
+            media_type = state["media_type"]
             role_value = media_asset_roles.get(asset_id) if isinstance(media_asset_roles, dict) else None
             role = (
                 str(role_value.get("role") or "")
@@ -1368,54 +1517,49 @@ class OracleWorker:
             )
             if usage_class == USAGE_MUSIC_SOUNDTRACK and not audio_edit_recipe:
                 raise ValueError("soundtrack asset requires canonical audio_edit_recipe evidence")
-            if not usage_permitted(rights, usage_class):
+            if state["rights_json"] and not usage_permitted(state["rights_json"], usage_class):
                 raise ValueError(f"asset {asset_id} does not permit usage class {usage_class}")
-
-            rights_version = int(row.get("rights_version") or 1)
-            economics_version = int(row.get("economics_version") or 1)
-            originality = int(row.get("originality_status") or ORIGINALITY_ORIGINAL)
-            if originality == ORIGINALITY_DERIVATIVE:
+            if state["originality_status"] == ORIGINALITY_DERIVATIVE:
                 contains_derivatives = True
 
-            share_bps = 0
+            # Similarity was decided once, at registration; the redirect follows the asset's
+            # lineage. Soundtracks are licensed through embedded bindings, not the manifest.
             beneficiary = None
-            # Post display/cache URLs describe the top-level visual output, not the
-            # protected catalog M4A. Soundtrack identity is already resolved and is
-            # bound by the canonical AudioEditRecipe evidence instead.
-            media_url = (
-                None
-                if usage_class == USAGE_MUSIC_SOUNDTRACK
-                else (media_urls[idx] if idx < len(media_urls) else None)
-            )
-            if media_url:
-                analysis = await self.analysis.analyze(
-                    self.network,
-                    post_id,
-                    media_url,
-                    idx,
-                    int(row.get("media_type") or 1),
-                    creator_wallet_address=post.get("creator_address"),
-                )
-                submission = self.decisions.build_submission(post, analysis)
-                reasoning_parts.append(submission.reasoning)
-                if submission.original_creator:
-                    beneficiary = submission.original_creator
-                    share_bps = max(share_bps, submission.highest_similarity_score)
-                    derivative_target = submission.derivative_redirection_target
-                if submission.needs_review:
-                    contains_unresolved = True
+            share_bps = 0
+            if usage_class != USAGE_MUSIC_SOUNDTRACK:
+                source_creator = None
+                parent_id = state["lineage_parent_id"]
+                if parent_id and parent_id != asset_id:
+                    parent = self._load_composition_asset(parent_id)
+                    source_creator = _first_address(parent["beneficiaries"]) or _first_address(parent["creators"])
+                elif owner and state["creators"] and not any(
+                    addresses_equal(c, owner) for c in state["creators"]
+                ):
+                    # Exact-fingerprint link straight to someone else's asset.
+                    source_creator = _first_address(state["beneficiaries"]) or _first_address(state["creators"])
+                if source_creator and not addresses_equal(source_creator, owner):
+                    beneficiary = source_creator
+                    share_bps = redirect_share_bps(
+                        cfg,
+                        license_compensation_bps=state["license_compensation_bps"],
+                        embedded_audio_only=state["embedded_audio_only"],
+                    )
+                    reasoning_parts.append(f"asset {asset_id} derives from work by {source_creator}")
 
             asset_inputs.append(
                 AssetVersionInput(
                     asset_id=asset_id,
-                    rights_version=rights_version,
-                    economics_version=economics_version,
+                    rights_version=state["rights_version"],
+                    economics_version=state["economics_version"],
+                    authorization_version=state["authorization_version"],
                     usage_class=usage_class,
                     share_bps=share_bps,
                     beneficiary=beneficiary,
                     source_asset_id=asset_id,
                 )
             )
+            usage_classes[asset_id] = usage_class
+            media_types[asset_id] = media_type
             if share_bps > 0 and beneficiary:
                 manifest_entries.append(asset_inputs[-1])
 
@@ -1430,46 +1574,50 @@ class OracleWorker:
                 },
             )
 
-        cfg = self.submitter.get_poc_config()
-        self.config_cache.set(self.network, cfg)
-        reasoning = truncate_reasoning("; ".join(reasoning_parts) or "Composition analysis complete.", int(cfg.get("max_reasoning_length") or 5000))
+        contains_unresolved = unresolved_count > 0
+        if contains_unresolved:
+            reasoning_parts.append(f"{unresolved_count} clip(s) still waiting on registration")
+        reasoning = truncate_reasoning(
+            "; ".join(reasoning_parts) or "Composition analysis complete.",
+            int(cfg.get("max_reasoning_length") or 5000),
+        )
         evidence = truncate_evidence_urls(evidence, int(cfg.get("max_evidence_urls") or 10)) or None
 
         spt_pool_id = payload.get("spt_id")
         if not spt_pool_id and self.submitter.client:
             fields, _ = self.submitter.client.fetch_post_fields(post_id)
             spt_pool_id = self.submitter.client.extract_spt_pool_id(fields or {})
+        # enable_spt_for_post stores a ReservationPool. The sync entry needs a TokenPool.
+        if spt_pool_id and self.submitter.client:
+            kind = self.submitter.client.object_type(str(spt_pool_id)) or ""
+            if "::social_proof_tokens::TokenPool" not in kind:
+                spt_pool_id = None
 
         composition = build_composition_submission(
             post_id=post_id,
             assets=asset_inputs,
             manifest_entries=manifest_entries or None,
-            derivative_redirection_target=derivative_target,
+            derivative_redirection_target=DERIVATIVE_TARGET_WALLET,
             max_embedded_asset_redirect_bps=int(cfg.get("max_embedded_asset_redirect_bps") or 5000),
             contains_derivatives=contains_derivatives,
             contains_unresolved_assets=contains_unresolved,
             reasoning=reasoning,
             evidence_urls=evidence,
             spt_pool_id=str(spt_pool_id) if spt_pool_id else None,
+            owner=owner,
         )
-        move_call = build_analyze_post_composition_move_call(composition)
-        tx = self.submitter.submit_analyze_post_composition(move_call)
-        tx_digest = tx.get("tx_hash")
-
         bindings: list[EmbeddedAssetBinding] = []
         oracle_address = os.getenv("MYSO_POC_ORACLE_ADDRESS", "")
         if not oracle_address and self.submitter.client:
             oracle_address = self.submitter.client.wallet.get_address()
-        for idx, asset_id in enumerate(media_asset_ids):
-            media_type = int(
-                (self.media_assets.get(self.network, str(asset_id)) or {}).get("media_type") or 1
-            )
-            usage_class = USAGE_MUSIC_SOUNDTRACK if media_type == 3 else USAGE_SOCIAL_POST
+        for asset_id in media_asset_ids:
+            usage_class = usage_classes[asset_id]
+            media_type = media_types[asset_id]
             component = (
-                MEDIA_COMPONENT_VIDEO
+                MEDIA_COMPONENT_AUDIO
+                if usage_class == USAGE_MUSIC_SOUNDTRACK or media_type == 3
+                else MEDIA_COMPONENT_VIDEO
                 if media_type == 2
-                else MEDIA_COMPONENT_AUDIO
-                if media_type == 3
                 else MEDIA_COMPONENT_IMAGE
             )
             bindings.append(
@@ -1486,24 +1634,34 @@ class OracleWorker:
                     ),
                 )
             )
+        calls = build_attach_and_analyze_calls(composition, attach)
         if bindings and oracle_address:
-            bind_mc = build_record_embedded_bindings_move_call(
-                oracle_address=oracle_address,
-                post_id=post_id,
-                bindings=bindings,
+            calls.append(
+                build_record_embedded_bindings_move_call(
+                    oracle_address=oracle_address,
+                    post_id=post_id,
+                    bindings=bindings,
+                )
             )
-            bind_tx = self.submitter.submit_move_call(bind_mc)
-            if composition.manifest:
-                try:
-                    manifest_mc = build_submit_candidate_revenue_manifest_move_call(
+            manifest_entries_out = (composition.manifest or {}).get("entries") or []
+            if manifest_entries_out:
+                calls.append(
+                    build_submit_candidate_revenue_manifest_move_call(
                         oracle_address=oracle_address,
                         post_id=post_id,
-                        manifest_entries=composition.manifest.get("entries") or [],
+                        manifest_entries=manifest_entries_out,
                         manifest_version=1,
                     )
-                    self.submitter.submit_move_call(manifest_mc)
-                except Exception as exc:
-                    logger.warning("candidate manifest submit failed: %s", exc)
+                )
+        tx = self.submitter.submit_move_call_batch(calls)
+        failure = _tx_failure(tx)
+        if failure:
+            if _is_dispute_in_progress_abort(failure):
+                raise CompositionDeferredForDispute(post_id, payload)
+            raise RuntimeError(f"composition transaction failed: {failure}")
+        tx_digest = tx.get("tx_hash")
+
+        if bindings and oracle_address:
             self.jobs.enqueue(
                 self.network,
                 post_id,
@@ -1524,7 +1682,7 @@ class OracleWorker:
                         for b in bindings
                     ],
                     "composition_tx": tx_digest,
-                    "bindings_tx": bind_tx.get("tx_hash"),
+                    "bindings_tx": tx_digest,
                 },
             )
 
@@ -1561,6 +1719,7 @@ class OracleWorker:
                 "tx_digest": tx_digest,
                 "composition_status": composition.composition_status,
                 "monetization_status": composition.monetization_status,
+                "contains_unresolved_assets": contains_unresolved,
             },
         )
 

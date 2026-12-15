@@ -451,6 +451,63 @@ def encode_claim(claim: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _opt_bytes(value: Any) -> list[Any]:
+    if isinstance(value, (bytes, bytearray)) and value:
+        return [bytes_to_move_hex(value)]
+    if isinstance(value, str) and value:
+        return [value]
+    return []
+
+
+def _opt_u64(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    return [str(int(value))]
+
+
+def claim_argument_lists(claims: list[dict[str, Any]]) -> list[Any]:
+    """Parallel primitive lists for `*_from_parts` claim arguments."""
+    return [
+        [int(c["claim_type"]) for c in claims],
+        [_normalize_object_id(str(c["claimant"])) for c in claims],
+        [_move_option_address(c.get("asset_id")) for c in claims],
+        [str(int(c.get("rights_mask", 0))) for c in claims],
+        [int(c.get("scope", 0)) for c in claims],
+        [int(c.get("verification_status", CLAIM_ORACLE_VERIFIED)) for c in claims],
+        [_opt_bytes(c.get("evidence_commitment")) for c in claims],
+    ]
+
+
+def usage_grant_argument_lists(grants: list[dict[str, Any]]) -> list[Any]:
+    """Parallel primitive lists for `*_from_parts` usage-grant arguments."""
+    return [
+        [int(g["usage_class"]) for g in grants],
+        [
+            str(int(g.get("granted_rights", required_rights_for_usage(int(g["usage_class"])))))
+            for g in grants
+        ],
+        [int(g.get("license_type", LICENSE_NON_EXCLUSIVE)) for g in grants],
+        [int(g.get("compensation_type", COMPENSATION_NONE)) for g in grants],
+        [str(int(g.get("compensation_bps", 0))) for g in grants],
+        [bool(g.get("attribution_required", False)) for g in grants],
+        [
+            bool(g.get("derivatives_permitted", _usage_requires_derivatives(int(g["usage_class"])) or True))
+            for g in grants
+        ],
+        [bool(g.get("commercial_use_permitted", True)) for g in grants],
+        [str(int(g.get("effective_from", 0))) for g in grants],
+        [_opt_u64(g.get("expires_at")) for g in grants],
+        [bool(g.get("revocable", True)) for g in grants],
+    ]
+
+
+def split_argument_lists(splits: list[dict[str, Any]]) -> list[Any]:
+    return [
+        [_normalize_object_id(str(s["beneficiary"])) for s in splits],
+        [str(int(s.get("share_bps", MANIFEST_BPS_TOTAL))) for s in splits],
+    ]
+
+
 def encode_usage_grant(grant: dict[str, Any]) -> dict[str, Any]:
     """Field map for unsafe_moveCall JSON-to-BCS (no type wrapper)."""
     usage_class = int(grant["usage_class"])
@@ -481,7 +538,7 @@ def build_finalize_media_asset_move_call(
     clock_id: str | None = None,
     now_ms: int = 0,
 ) -> dict[str, Any]:
-    """Return unsafe_moveCall payload for media_asset::finalize_media_asset."""
+    """Return unsafe_moveCall payload for proof_of_creativity::finalize_media_asset_from_parts."""
     cfg = config_id or os.getenv("MYSO_POC_CONFIG_ID", "")
     if not cfg:
         raise RuntimeError("MYSO_POC_CONFIG_ID not configured")
@@ -489,12 +546,7 @@ def build_finalize_media_asset_move_call(
     splits = resolution.beneficiary_splits
     if not splits:
         splits = default_beneficiary_splits(resolution.submitter)
-    encoded_splits = [
-        encode_beneficiary_split(str(s["beneficiary"]), int(s.get("share_bps", MANIFEST_BPS_TOTAL)))
-        for s in splits
-    ]
 
-    primary = _normalize_object_id(resolution.submitter)
     claims = resolution.claims
     usage_grants = resolution.usage_grants
     if not claims or not usage_grants:
@@ -503,7 +555,7 @@ def build_finalize_media_asset_move_call(
     return {
         "packageObjectId": _package_id(),
         "module": "proof_of_creativity",
-        "function": "finalize_media_asset",
+        "function": "finalize_media_asset_from_parts",
         "typeArguments": [],
         "arguments": [
             cfg,
@@ -513,9 +565,9 @@ def build_finalize_media_asset_move_call(
             _move_option_address(resolution.lineage_parent_id),
             int(resolution.asset_kind),
             _move_option_address(resolution.related_work_id),
-            [encode_claim(c) for c in claims],
-            [encode_usage_grant(g) for g in usage_grants],
-            encoded_splits,
+            *claim_argument_lists(claims),
+            *usage_grant_argument_lists(usage_grants),
+            *split_argument_lists(splits),
             clock_id or _clock_object_id(),
         ],
     }

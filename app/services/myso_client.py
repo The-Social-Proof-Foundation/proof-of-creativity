@@ -216,6 +216,21 @@ class MySocialClient:
         )
         return fields, None
 
+    def object_type(self, object_id: str) -> str | None:
+        rpc_request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "myso_getObject",
+            "params": [object_id, {"showType": True}],
+        }
+        response = self.session.post(self.rpc_url, json=rpc_request, timeout=10)
+        response.raise_for_status()
+        result = response.json()
+        if "error" in result:
+            return None
+        value = result.get("result", {}).get("data", {}).get("type")
+        return str(value) if value else None
+
     @staticmethod
     def post_has_active_poc(fields: Dict[str, Any]) -> bool:
         """
@@ -468,6 +483,73 @@ class MySocialClient:
         result["move_function"] = move_call_data.get("function")
         return result
 
+    def _submit_with_gas_retry(self, submit):
+        """Rebuild and resend when the gas coin moved or a just-created object is not visible yet."""
+        last_error: Exception | None = None
+        for attempt in range(5):
+            try:
+                return submit()
+            except RuntimeError as exc:
+                last_error = exc
+                text = str(exc)
+                retryable = "not available for consumption" in text or "unable to fetch object" in text
+                if not retryable or attempt == 4:
+                    raise
+                time.sleep(1)
+        raise last_error or RuntimeError("chain submit failed")
+
+    def submit_move_call_batch(
+        self,
+        move_calls: list[dict],
+        *,
+        wallet: Optional[MySocialWallet] = None,
+    ) -> dict:
+        """Execute several Move calls as ONE transaction (all succeed or none do).
+
+        Uses `unsafe_batchTransaction`, which cannot pass one call's result into another;
+        use `submit_ptb` when results must be chained.
+        """
+        if not move_calls:
+            raise ValueError("submit_move_call_batch requires at least one Move call")
+        signer = wallet or self.wallet
+        rpc_request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "unsafe_batchTransaction",
+            "params": [
+                signer.get_address(),
+                [
+                    {
+                        "moveCallRequestParams": {
+                            "packageObjectId": mc["packageObjectId"],
+                            "module": mc["module"],
+                            "function": mc["function"],
+                            "typeArguments": mc.get("typeArguments", []),
+                            "arguments": mc["arguments"],
+                        }
+                    }
+                    for mc in move_calls
+                ],
+                None,
+                os.getenv("MYSO_POC_GAS_BUDGET", "30000000"),
+                None,
+            ],
+        }
+        def submit_batch():
+            response = self.session.post(self.rpc_url, json=rpc_request, timeout=60)
+            response.raise_for_status()
+            built = response.json()
+            if "error" in built:
+                logger.error("Failed to build batch transaction", error=json.dumps(built["error"], indent=2))
+                raise RuntimeError(str(built["error"]))
+            tx_bytes = built["result"]["txBytes"]
+            signature_b64 = signer.sign_transaction_block_b64(tx_bytes)
+            result = self._execute_transaction_bytes(tx_bytes, signature_b64, move_calls[-1])
+            result["move_functions"] = [mc.get("function") for mc in move_calls]
+            return result
+
+        return self._submit_with_gas_retry(submit_batch)
+
     def submit_ptb(
         self,
         steps: list[dict],
@@ -513,9 +595,13 @@ class MySocialClient:
 
     def _submit_move_call(self, move_call_data: dict, *, wallet: Optional[MySocialWallet] = None) -> dict:
         signer = wallet or self.wallet
-        built = self._build_unsigned_move_call(move_call_data, signer.get_address())
-        signature_b64 = signer.sign_transaction_block_b64(built["txBytes"])
-        return self._execute_transaction_bytes(built["txBytes"], signature_b64, move_call_data)
+
+        def submit_once():
+            built = self._build_unsigned_move_call(move_call_data, signer.get_address())
+            signature_b64 = signer.sign_transaction_block_b64(built["txBytes"])
+            return self._execute_transaction_bytes(built["txBytes"], signature_b64, move_call_data)
+
+        return self._submit_with_gas_retry(submit_once)
 
     def _execute_transaction_bytes(
         self,
@@ -610,7 +696,11 @@ class MySocialClient:
 def init_myso_client() -> Optional[MySocialClient]:
     """Initialize MySocial client when `MYSO_INTEGRATION_ENABLED` is truthy."""
 
+    from dotenv import load_dotenv
+
     from app.services.poc_utils import mys_integration_enabled_from_env, poc_strict_oracle_from_env
+
+    load_dotenv()
 
     if not mys_integration_enabled_from_env():
         logger.info("MySocial blockchain integration disabled")

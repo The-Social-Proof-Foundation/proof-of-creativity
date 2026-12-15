@@ -4,11 +4,14 @@ ecdsa>=0.18.0
 cryptography>=41.0.0
 pynacl>=1.5.0
 mnemonic>=0.21
+# ML-DSA-65 (FIPS 204) post-quantum signing; pure Python
+dilithium-py>=1.5.1
 
 # Optional: secp256k1/secp256r1 mnemonic HD paths only (requires coincurve; Python 3.10–3.13)
 # pip install bip-utils>=2.9.0
 
 # MySocial fullnode gRPC (EventService.ListAuthenticatedEvents)
-grpcio>=1.60.0
-grpcio-tools>=1.60.0
-protobuf>=4.25.0
+# app/chain/proto/*_pb2.py are generated with protobuf 7.35 and need a 7.x runtime.
+grpcio>=1.86.1
+grpcio-tools>=1.86.1
+protobuf>=7.35.1,<8

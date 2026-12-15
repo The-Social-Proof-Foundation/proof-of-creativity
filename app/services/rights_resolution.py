@@ -115,7 +115,7 @@ def resolve_rights_target(
             target_kind=TARGET_KIND_VAULT,
             beneficiary_address=beneficiary,
             vault_id=vault_id,
-            submit_function="submit_media_asset_rights_dispute_for_beneficiary",
+            submit_function="submit_media_asset_rights_dispute_for_beneficiary_from_parts",
         )
 
     if kind == TARGET_KIND_ONCHAIN_USERNAME:
@@ -132,7 +132,7 @@ def resolve_rights_target(
                 target_kind=TARGET_KIND_ONCHAIN_USERNAME,
                 beneficiary_address=beneficiary,
                 username=committed_username,
-                submit_function="submit_media_asset_rights_dispute_for_onchain_username",
+                submit_function="submit_media_asset_rights_dispute_for_onchain_username_from_parts",
             )
         profile = fetch_profile_for_username(chain, username)
         if not profile:
@@ -145,7 +145,7 @@ def resolve_rights_target(
             target_kind=TARGET_KIND_ONCHAIN_USERNAME,
             beneficiary_address=beneficiary,
             username=username,
-            submit_function="submit_media_asset_rights_dispute_for_profile_username",
+            submit_function="submit_media_asset_rights_dispute_for_profile_username_from_parts",
         )
 
     if kind == TARGET_KIND_OFFCHAIN:
@@ -168,7 +168,7 @@ def resolve_rights_target(
                 username=str(existing["username"]),
                 identity_source=source,
                 identity_hash=hash_hex,
-                submit_function="submit_media_asset_rights_dispute_for_offchain_identity",
+                submit_function="submit_media_asset_rights_dispute_for_offchain_identity_from_parts",
             )
         username = namespaced_offchain_username(str(handle))
         if not fetch_username_availability(chain, username):
@@ -183,7 +183,7 @@ def resolve_rights_target(
             username=username,
             identity_source=source,
             identity_hash=hash_hex,
-            submit_function="submit_media_asset_rights_dispute_for_new_offchain_identity",
+            submit_function="submit_media_asset_rights_dispute_for_new_offchain_identity_from_parts",
         )
 
     raise RightsResolutionError(f"unknown rights target kind {kind}")

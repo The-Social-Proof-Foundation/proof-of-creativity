@@ -95,15 +95,25 @@ def build_record_embedded_bindings_move_call(
     bindings: list[EmbeddedAssetBinding],
     clock_id: str | None = None,
 ) -> dict[str, Any]:
+    def evidence(binding: EmbeddedAssetBinding) -> list[Any]:
+        if binding.evidence_commitment:
+            return [bytes_to_move_hex(binding.evidence_commitment)]
+        return []
+
     return {
         "packageObjectId": _package_id(),
         "module": "post",
-        "function": "record_embedded_bindings",
+        "function": "record_embedded_bindings_from_parts",
         "typeArguments": [],
         "arguments": [
             _normalize_object_id(oracle_address or _oracle_address()),
             _normalize_object_id(post_id),
-            [encode_embedded_binding(b) for b in bindings],
+            [str(int(b.binding_id)) for b in bindings],
+            [_normalize_object_id(b.source_asset_id) for b in bindings],
+            [int(b.usage_class) for b in bindings],
+            [int(b.stem) for b in bindings],
+            [int(b.media_component) for b in bindings],
+            [evidence(b) for b in bindings],
             clock_id or _clock_object_id(),
         ],
         "label": "record_embedded_bindings",
@@ -159,41 +169,28 @@ def build_submit_candidate_revenue_manifest_move_call(
     manifest_version: int = 1,
     clock_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build Move call for post::submit_candidate_revenue_manifest."""
-    entry_type = f"{_package_id()}::media_asset::ManifestEntry"
-    manifest_type = f"{_package_id()}::media_asset::RevenueManifest"
-    encoded_entries = []
-    for entry in manifest_entries:
+    """Build Move call for post::submit_candidate_revenue_manifest_from_parts."""
+
+    def source_arg(entry: dict[str, Any]) -> Any:
         source = entry.get("source_asset_id")
-        source_field = (
-            {"Some": _normalize_object_id(str(source))}
-            if source
-            else {"None": None}
-        )
-        encoded_entries.append(
-            {
-                "type": entry_type,
-                "fields": {
-                    "beneficiary": _normalize_object_id(str(entry.get("beneficiary", "0x0"))),
-                    "share_bps": str(int(entry.get("share_bps", 0))),
-                    "source_asset_id": source_field,
-                    "payout_mode": str(int(entry.get("payout_mode", 0))),
-                },
-            }
-        )
-    manifest = {
-        "type": manifest_type,
-        "fields": {"entries": encoded_entries},
-    }
+        if isinstance(source, (list, dict)):
+            return source
+        if source:
+            return [_normalize_object_id(str(source))]
+        return []
+
     return {
         "packageObjectId": _package_id(),
         "module": "post",
-        "function": "submit_candidate_revenue_manifest",
+        "function": "submit_candidate_revenue_manifest_from_parts",
         "typeArguments": [],
         "arguments": [
             _normalize_object_id(oracle_address or _oracle_address()),
             _normalize_object_id(post_id),
-            manifest,
+            [_normalize_object_id(str(e.get("beneficiary", "0x0"))) for e in manifest_entries],
+            [str(int(e.get("share_bps", 0))) for e in manifest_entries],
+            [source_arg(e) for e in manifest_entries],
+            [int(e.get("payout_mode", 0)) for e in manifest_entries],
             str(int(manifest_version)),
             clock_id or _clock_object_id(),
         ],

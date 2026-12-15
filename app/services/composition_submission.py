@@ -19,6 +19,7 @@ from app.services.poc_utils import DERIVATIVE_TARGET_ESCROW, DERIVATIVE_TARGET_W
 
 # Mirrors social_contracts::media_asset
 USAGE_SOCIAL_POST = 1
+COMPOSITION_PENDING = 1
 COMPOSITION_VERIFIED = 2
 COMPOSITION_INVALID = 3
 MONETIZATION_NONE = 0
@@ -33,6 +34,7 @@ class AssetVersionInput:
     asset_id: str
     rights_version: int = 1
     economics_version: int = 1
+    authorization_version: int = 1
     usage_class: int = USAGE_SOCIAL_POST
     share_bps: int = 0
     beneficiary: str | None = None
@@ -64,6 +66,7 @@ def encode_asset_version_commitment(asset: AssetVersionInput) -> dict[str, Any]:
         "asset_id": _normalize_object_id(asset.asset_id),
         "rights_version": str(int(asset.rights_version)),
         "economics_version": str(int(asset.economics_version)),
+        "authorization_version": str(int(asset.authorization_version)),
         "usage_class": int(asset.usage_class),
     }
 
@@ -86,21 +89,66 @@ def build_revenue_manifest(
     *,
     derivative_redirection_target: int = DERIVATIVE_TARGET_WALLET,
     max_embedded_asset_redirect_bps: int | None = None,
+    owner: str | None = None,
 ) -> dict[str, Any]:
-    """Split the creator-attributable pool across manifest entries (must sum to 10_000 bps)."""
+    """Split the creator-attributable pool across manifest entries (must sum to 10_000 bps).
+
+    With `owner`, each source entry keeps its own share (capped like the contract does) and the
+    owner takes the remainder as the no-source entry. The contract's cap needs such an entry to
+    absorb any excess, so redirects without an owner entry abort on chain.
+    """
     cap = MANIFEST_BPS_TOTAL
     if max_embedded_asset_redirect_bps is not None:
         cap = min(int(max_embedded_asset_redirect_bps), MANIFEST_BPS_TOTAL)
 
-    manifest_entries: list[dict[str, Any]] = []
     positive = [e for e in entries if int(e.share_bps) > 0]
     if not positive:
         return {"entries": []}
 
+    payout_mode = PAYOUT_ESCROW if derivative_redirection_target == DERIVATIVE_TARGET_ESCROW else PAYOUT_WALLET
+
+    if owner:
+        shares = [(e, min(int(e.share_bps), cap)) for e in positive]
+        total = sum(bps for _, bps in shares)
+        if total > MANIFEST_BPS_TOTAL:
+            scaled: list[tuple[AssetVersionInput, int]] = []
+            running = 0
+            for i, (entry, bps) in enumerate(shares):
+                if i == len(shares) - 1:
+                    part = MANIFEST_BPS_TOTAL - running
+                else:
+                    part = bps * MANIFEST_BPS_TOTAL // total
+                    running += part
+                scaled.append((entry, part))
+            shares = scaled
+            total = MANIFEST_BPS_TOTAL
+        manifest_entries = [
+            {
+                "beneficiary": _normalize_object_id(str(entry.beneficiary or entry.asset_id)),
+                "share_bps": str(bps),
+                "source_asset_id": _move_option_address(_source_id(entry)),
+                "payout_mode": int(entry.payout_mode or payout_mode),
+            }
+            for entry, bps in shares
+            if bps > 0
+        ]
+        remainder = MANIFEST_BPS_TOTAL - total
+        if remainder > 0:
+            manifest_entries.append(
+                {
+                    "beneficiary": _normalize_object_id(str(owner)),
+                    "share_bps": str(remainder),
+                    "source_asset_id": _move_option_address(None),
+                    "payout_mode": PAYOUT_WALLET,
+                }
+            )
+        return {"entries": manifest_entries}
+
+    manifest_entries: list[dict[str, Any]] = []
     total = sum(int(e.share_bps) for e in positive)
     if total != MANIFEST_BPS_TOTAL:
         # Normalize proportionally then fix rounding on last entry.
-        scaled: list[tuple[AssetVersionInput, int]] = []
+        scaled = []
         running = 0
         for i, entry in enumerate(positive):
             if i == len(positive) - 1:
@@ -113,11 +161,10 @@ def build_revenue_manifest(
     else:
         positive_bps = [(e, int(e.share_bps)) for e in positive]
 
-    payout_mode = PAYOUT_ESCROW if derivative_redirection_target == DERIVATIVE_TARGET_ESCROW else PAYOUT_WALLET
     reclaimed = 0
     clamped: list[tuple[AssetVersionInput, int]] = []
     for entry, bps in positive_bps:
-        source_id = entry.source_asset_id or entry.asset_id
+        source_id = _embedded_source(entry)
         if source_id and bps > cap:
             reclaimed += bps - cap
             bps = cap
@@ -125,7 +172,7 @@ def build_revenue_manifest(
 
     if reclaimed > 0:
         for i, (entry, bps) in enumerate(clamped):
-            if not (entry.source_asset_id or entry.asset_id):
+            if not _embedded_source(entry):
                 clamped[i] = (entry, bps + reclaimed)
                 reclaimed = 0
                 break
@@ -139,12 +186,47 @@ def build_revenue_manifest(
             {
                 "beneficiary": _normalize_object_id(str(beneficiary)),
                 "share_bps": str(bps),
-                "source_asset_id": _move_option_address(entry.source_asset_id or entry.asset_id),
+                "source_asset_id": _move_option_address(_source_id(entry)),
                 "payout_mode": int(entry.payout_mode or payout_mode),
             }
         )
 
     return {"entries": manifest_entries}
+
+
+def _embedded_source(entry: AssetVersionInput) -> str | None:
+    """Empty source_asset_id means the share is the post owner's, not an embedded work."""
+    if entry.source_asset_id == "":
+        return None
+    return entry.source_asset_id or entry.asset_id or None
+
+
+def _source_id(entry: AssetVersionInput) -> str | None:
+    source = _embedded_source(entry)
+    return _normalize_object_id(source) if source else None
+
+
+def _analysis_parts(analysis: dict[str, Any]) -> list[Any]:
+    assets = analysis.get("assets") or []
+    return [
+        str(analysis.get("analyzed_at") or int(time.time() * 1000)),
+        int(analysis.get("usage_context") or USAGE_SOCIAL_POST),
+        [a["asset_id"] for a in assets],
+        [str(a.get("rights_version") or 1) for a in assets],
+        [str(a.get("economics_version") or 1) for a in assets],
+        [str(a.get("authorization_version") or 1) for a in assets],
+        [int(a.get("usage_class") or USAGE_SOCIAL_POST) for a in assets],
+    ]
+
+
+def _manifest_parts(manifest: dict[str, Any] | None) -> list[Any]:
+    entries = (manifest or {}).get("entries") or []
+    return [
+        [e["beneficiary"] for e in entries],
+        [str(e["share_bps"]) for e in entries],
+        [e.get("source_asset_id") or [] for e in entries],
+        [int(e.get("payout_mode") or PAYOUT_WALLET) for e in entries],
+    ]
 
 
 def build_analyze_post_composition_move_call(
@@ -156,6 +238,11 @@ def build_analyze_post_composition_move_call(
     token_registry_id: str | None = None,
     clock_id: str | None = None,
 ) -> dict[str, Any]:
+    """`analyze_post_composition_from_parts(_sync_token_pool)`.
+
+    The plain entry points take `CompositionAnalysis` / `RevenueManifest` by value, which the
+    executor rejects as pure arguments, so the analysis and manifest go as parallel vectors.
+    """
     cfg = config_id or os.getenv("MYSO_POC_CONFIG_ID", "")
     registry = registry_id or os.getenv("MYSO_POC_REGISTRY_ID", "")
     vault_dir = vault_directory_id or os.getenv("MYSO_POC_VAULT_DIRECTORY_ID", "")
@@ -164,8 +251,8 @@ def build_analyze_post_composition_move_call(
     tail = [
         int(submission.composition_status),
         int(submission.monetization_status),
-        submission.analysis,
-        [submission.manifest] if submission.manifest else [],
+        *_analysis_parts(submission.analysis),
+        *_manifest_parts(submission.manifest),
         _move_option_string(submission.reasoning),
         _move_option_vector_string(submission.evidence_urls),
         bool(submission.contains_derivatives),
@@ -178,7 +265,7 @@ def build_analyze_post_composition_move_call(
         return {
             "packageObjectId": _package_id(),
             "module": "proof_of_creativity",
-            "function": "analyze_post_composition_sync_token_pool",
+            "function": "analyze_post_composition_from_parts_sync_token_pool",
             "typeArguments": [],
             "arguments": [
                 cfg,
@@ -194,7 +281,7 @@ def build_analyze_post_composition_move_call(
     return {
         "packageObjectId": _package_id(),
         "module": "proof_of_creativity",
-        "function": "analyze_post_composition",
+        "function": "analyze_post_composition_from_parts",
         "typeArguments": [],
         "arguments": [
             cfg,
@@ -204,6 +291,47 @@ def build_analyze_post_composition_move_call(
             *tail,
         ],
     }
+
+
+def build_attach_resolved_media_assets_move_call(
+    post_id: str,
+    media_asset_ids: list[str],
+    *,
+    config_id: str | None = None,
+    clock_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "packageObjectId": _package_id(),
+        "module": "proof_of_creativity",
+        "function": "attach_resolved_media_assets",
+        "typeArguments": [],
+        "arguments": [
+            config_id or os.getenv("MYSO_POC_CONFIG_ID", ""),
+            _normalize_object_id(post_id),
+            [_normalize_object_id(a) for a in media_asset_ids],
+            clock_id or _clock_object_id(),
+        ],
+    }
+
+
+def build_attach_and_analyze_calls(
+    submission: CompositionSubmission,
+    attach_media_asset_ids: list[str],
+) -> list[dict[str, Any]]:
+    """Ordered Move calls for one atomic batch: attach (when needed) then analyze.
+
+    Attaching and analyzing in the same transaction keeps the post's `media_asset_ids`
+    and the submitted analysis from drifting apart.
+    """
+    calls: list[dict[str, Any]] = []
+    if attach_media_asset_ids:
+        calls.append(
+            build_attach_resolved_media_assets_move_call(
+                submission.post_id, attach_media_asset_ids
+            )
+        )
+    calls.append(build_analyze_post_composition_move_call(submission))
+    return calls
 
 
 def build_composition_submission_from_assets(
@@ -218,6 +346,7 @@ def build_composition_submission_from_assets(
     reasoning: str | None = None,
     evidence_urls: list[str] | None = None,
     spt_pool_id: str | None = None,
+    owner: str | None = None,
 ) -> CompositionSubmission:
     analysis = build_composition_analysis(assets)
     manifest_src = manifest_entries or [a for a in assets if int(a.share_bps) > 0]
@@ -225,12 +354,15 @@ def build_composition_submission_from_assets(
         manifest_src,
         derivative_redirection_target=derivative_redirection_target,
         max_embedded_asset_redirect_bps=max_embedded_asset_redirect_bps,
+        owner=owner,
     )
 
     composition_status = COMPOSITION_VERIFIED
     monetization_status = MONETIZATION_NONE
     if contains_unresolved_assets:
-        composition_status = COMPOSITION_INVALID
+        # Partial result: clips are still registering and composition will run again, so the
+        # post reads "review pending" rather than invalid.
+        composition_status = COMPOSITION_PENDING
         monetization_status = MONETIZATION_RESTRICTED
     elif manifest_src and any(int(e.share_bps) > 0 for e in manifest_src):
         monetization_status = MONETIZATION_ENABLED

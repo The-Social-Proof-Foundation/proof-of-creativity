@@ -16,6 +16,15 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _json_dumps(value: Any) -> str:
+    def convert(obj: Any) -> str:
+        if isinstance(obj, (bytes, bytearray)):
+            return obj.hex()
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+    return json.dumps(value, default=convert)
+
+
 class ChainPostRepository:
     def upsert_discovered(
         self,
@@ -280,8 +289,9 @@ class JobRepository:
         *,
         error: str | None = None,
         delay_seconds: int = 15,
+        payload: dict | None = None,
     ) -> None:
-        """Return job to pending after a delay (used for media-not-ready / 404 races)."""
+        """Return job to pending after a delay (media-not-ready races, clips still registering)."""
         delay = max(1, int(delay_seconds))
         with get_db_connection() as conn:
             with conn.cursor() as cur:
@@ -290,12 +300,46 @@ class JobRepository:
                     UPDATE oracle_jobs
                     SET status = 'pending',
                         last_error = %s,
+                        payload = COALESCE(%s::jsonb, payload),
                         updated_at = NOW() + (%s * INTERVAL '1 second')
                     WHERE id = %s
                     """,
-                    (error, delay, job_id),
+                    (error, json.dumps(payload) if payload is not None else None, delay, job_id),
                 )
                 conn.commit()
+
+    def defer_for_dispute(self, job_id: str, *, payload: dict | None = None) -> None:
+        """Park a composition job until `release_dispute_deferred` runs for its post."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE oracle_jobs
+                    SET status = 'deferred_dispute',
+                        last_error = 'composition blocked while a staked PoC dispute is voting',
+                        payload = COALESCE(%s::jsonb, payload),
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (json.dumps(payload) if payload is not None else None, job_id),
+                )
+                conn.commit()
+
+    def release_dispute_deferred(self, network: str, post_id: str) -> int:
+        """Called on PoCDisputeResolvedEvent: return the post's parked jobs to pending."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE oracle_jobs
+                    SET status = 'pending', last_error = NULL, updated_at = NOW()
+                    WHERE network = %s AND post_id = %s AND status = 'deferred_dispute'
+                    """,
+                    (network, post_id),
+                )
+                count = cur.rowcount
+                conn.commit()
+                return int(count or 0)
 
     def complete(
         self,
@@ -549,6 +593,7 @@ class UsernameBeneficiaryRepository:
 
         with get_db_connection() as conn:
             with conn.cursor() as cur:
+                outcome_json = json.dumps({"claim_outcome": claim_outcome or {}})
                 cur.execute(
                     """
                     UPDATE username_beneficiaries
@@ -559,11 +604,22 @@ class UsernameBeneficiaryRepository:
                     """,
                     (
                         claim_tx_digest,
-                        json.dumps({"claim_outcome": claim_outcome or {}}),
+                        outcome_json,
                         network,
                         identity_hash,
                     ),
                 )
+                # The chain event may not be indexed yet, so the row is created on claim.
+                if cur.rowcount == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO username_beneficiaries (
+                            network, identity_hash, claimed, claim_tx_digest, metadata,
+                            created_at, updated_at
+                        ) VALUES (%s, %s, 'true', %s, %s::jsonb, NOW(), NOW())
+                        """,
+                        (network, identity_hash, claim_tx_digest, outcome_json),
+                    )
                 conn.commit()
 
 
@@ -588,12 +644,13 @@ class MediaAssetRepository:
                         media_type, originality_status, lineage_parent_id, creators,
                         rights_controllers, beneficiaries, beneficiary_splits, rights_json,
                         rights_version, economics_version, linked_existing, resolve_tx_digest,
-                        request_id, metadata, registered_at, updated_at
+                        request_id, corpus_media_id, metadata, registered_at, updated_at
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW()
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW()
                     )
                     ON CONFLICT (network, asset_id) DO UPDATE SET
                         fingerprint_commitment = COALESCE(EXCLUDED.fingerprint_commitment, chain_media_assets.fingerprint_commitment),
+                        corpus_media_id = COALESCE(EXCLUDED.corpus_media_id, chain_media_assets.corpus_media_id),
                         resolve_tx_digest = COALESCE(EXCLUDED.resolve_tx_digest, chain_media_assets.resolve_tx_digest),
                         metadata = COALESCE(EXCLUDED.metadata, chain_media_assets.metadata),
                         updated_at = NOW()
@@ -606,20 +663,36 @@ class MediaAssetRepository:
                         record.get("media_type"),
                         record.get("originality_status"),
                         record.get("lineage_parent_id"),
-                        json.dumps(record.get("creators") or []),
-                        json.dumps(record.get("rights_controllers") or []),
-                        json.dumps(record.get("beneficiaries") or []),
-                        json.dumps(record.get("beneficiary_splits") or []),
-                        json.dumps(record.get("rights_json") or {}),
+                        _json_dumps(record.get("creators") or []),
+                        _json_dumps(record.get("rights_controllers") or []),
+                        _json_dumps(record.get("beneficiaries") or []),
+                        _json_dumps(record.get("beneficiary_splits") or []),
+                        _json_dumps(record.get("rights_json") or {}),
                         record.get("rights_version", 1),
                         record.get("economics_version", 1),
                         bool(record.get("linked_existing")),
                         record.get("resolve_tx_digest"),
                         record.get("request_id"),
-                        json.dumps(record.get("metadata") or {}),
+                        record.get("corpus_media_id"),
+                        _json_dumps(record.get("metadata") or {}),
                     ),
                 )
                 conn.commit()
+
+    def find_by_corpus_media_id(self, network: str, corpus_media_id: str) -> dict | None:
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM chain_media_assets
+                    WHERE network = %s AND corpus_media_id = %s
+                    ORDER BY registered_at ASC
+                    LIMIT 1
+                    """,
+                    (network, corpus_media_id),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
 
     def find_by_fingerprint(self, network: str, fingerprint_commitment: str) -> dict | None:
         with get_db_connection() as conn:
@@ -901,51 +974,6 @@ class DerivativeEdgeRepository:
                     ORDER BY observed_at DESC
                     """,
                     (network, asset_id, asset_id),
-                )
-                return [dict(r) for r in cur.fetchall()]
-
-
-class DetectedRelationshipRepository:
-    def upsert(self, network: str, record: dict) -> None:
-        with get_db_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO detected_asset_relationships (
-                        network, proposal_id, accused_pending_id, accused_asset_id,
-                        original_asset_id, similarity_bps, status, evidence_commitment,
-                        tx_digest, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
-                    ON CONFLICT (network, proposal_id) DO UPDATE SET
-                        accused_asset_id = COALESCE(EXCLUDED.accused_asset_id, detected_asset_relationships.accused_asset_id),
-                        status = EXCLUDED.status,
-                        tx_digest = COALESCE(EXCLUDED.tx_digest, detected_asset_relationships.tx_digest),
-                        updated_at = NOW()
-                    """,
-                    (
-                        network,
-                        record["proposal_id"],
-                        record["accused_pending_id"],
-                        record.get("accused_asset_id"),
-                        record["original_asset_id"],
-                        int(record["similarity_bps"]),
-                        int(record.get("status", 0)),
-                        record.get("evidence_commitment"),
-                        record.get("tx_digest"),
-                    ),
-                )
-                conn.commit()
-
-    def list_for_pending(self, network: str, pending_id: str) -> list[dict]:
-        with get_db_connection() as conn:
-            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
-                cur.execute(
-                    """
-                    SELECT * FROM detected_asset_relationships
-                    WHERE network = %s AND accused_pending_id = %s
-                    ORDER BY created_at DESC
-                    """,
-                    (network, pending_id),
                 )
                 return [dict(r) for r in cur.fetchall()]
 

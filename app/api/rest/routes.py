@@ -21,13 +21,11 @@ from app.db.oracle_repository import (
     CheckpointRepository,
     CompositionAnalysisRepository,
     ConfigCacheRepository,
-    DetectedRelationshipRepository,
     DerivativeEdgeRepository,
     JobRepository,
     MediaAssetRepository,
     MediaAssetUsageRepository,
     MediaAssetRightsBundleRepository,
-    PendingDerivativeAssetRepository,
     PostEnforcementSnapshotRepository,
     UsernameBeneficiaryRepository,
 )
@@ -50,7 +48,6 @@ from app.services.media_asset_rights_governance_submission import (
     build_implement_media_asset_rights_move_call,
 )
 from app.services.derivative_graph_submission import (
-    build_accept_and_finalize_detected_ptb,
     build_derivative_finalize_ptb,
     build_original_finalize_ptb,
     ParentEdgeInput,
@@ -72,9 +69,7 @@ beneficiaries_repo = UsernameBeneficiaryRepository()
 media_assets_repo = MediaAssetRepository()
 media_usages_repo = MediaAssetUsageRepository()
 composition_repo = CompositionAnalysisRepository()
-pending_assets_repo = PendingDerivativeAssetRepository()
 derivative_edges_repo = DerivativeEdgeRepository()
-detected_relationships_repo = DetectedRelationshipRepository()
 post_enforcement_repo = PostEnforcementSnapshotRepository()
 rights_bundles_repo = MediaAssetRightsBundleRepository()
 
@@ -182,6 +177,39 @@ async def get_proof(post_id: str, network: str | None = Query(default=None)):
             raise HTTPException(status_code=404, detail="Proof file missing")
         return json.loads(path.read_text(encoding="utf-8"))
     return {"proof_bundle_uri": uri}
+
+
+@router.get("/posts/{post_id}/similarity")
+async def get_post_similarity(post_id: str, network: str | None = Query(default=None)):
+    """Perceptual-hash and embedding scores computed when this post was registered."""
+    net = _network_param(network)
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT sm.match_type, sm.similarity_score, sm.confidence_level, sm.match_media_id,
+                       og.post_id AS original_post_id, cp.creator_address AS original_owner
+                FROM media_post_links mpl
+                JOIN similarity_matches sm ON sm.query_media_id = mpl.media_id
+                LEFT JOIN LATERAL (
+                    SELECT post_id, created_at
+                    FROM media_post_links earlier
+                    WHERE earlier.network = mpl.network AND earlier.media_id = sm.match_media_id
+                    ORDER BY earlier.created_at ASC
+                    LIMIT 1
+                ) og ON true
+                LEFT JOIN chain_posts cp
+                    ON cp.network = mpl.network AND cp.post_id = og.post_id
+                WHERE mpl.network = %s AND mpl.post_id = %s
+                ORDER BY og.created_at ASC NULLS LAST, sm.similarity_score DESC
+                LIMIT 50
+                """,
+                (net, post_id),
+            )
+            rows = [dict(row) for row in cur.fetchall()]
+    for row in rows:
+        row["similarity_score"] = float(row["similarity_score"])
+    return {"network": net, "post_id": post_id, "matches": rows}
 
 
 @router.get("/posts/{post_id}/matches")
@@ -446,11 +474,18 @@ async def enqueue_claim(
     if job.get("status") == "failed":
         raise HTTPException(status_code=500, detail=job.get("last_error") or "claim job failed")
     record = beneficiaries_repo.get(net, identity_hash) or {}
+    payload = job.get("payload") or {}
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    job_result = payload.get("result") if isinstance(payload, dict) else None
+    if isinstance(job_result, str):
+        job_result = json.loads(job_result)
+    claim_tx = record.get("claim_tx_digest") or (job_result or {}).get("tx_digest")
     return {
         "network": net,
         "job_id": job_id,
         "status": "completed",
-        "claim_tx_digest": record.get("claim_tx_digest"),
+        "claim_tx_digest": claim_tx,
         # profile_created | username_reserved (+ profile_id / reserved_for / linked_wallet)
         "claim_outcome": (record.get("metadata") or {}).get("claim_outcome"),
         "beneficiary": record,
@@ -677,22 +712,6 @@ async def get_asset_derivatives(asset_id: str, network: str | None = Query(defau
     return {"network": net, "asset_id": asset_id, "edges": edges, "source": "local"}
 
 
-@router.get("/pending/{pending_id}")
-async def get_pending_asset(pending_id: str, network: str | None = Query(default=None)):
-    net = _network_param(network)
-    row = pending_assets_repo.get(net, pending_id)
-    if not row:
-        raise HTTPException(status_code=404, detail="Pending asset not found")
-    return {"network": net, "pending": row}
-
-
-@router.get("/pending/{pending_id}/proposals")
-async def list_pending_proposals(pending_id: str, network: str | None = Query(default=None)):
-    net = _network_param(network)
-    items = detected_relationships_repo.list_for_pending(net, pending_id)
-    return {"network": net, "pending_id": pending_id, "proposals": items}
-
-
 @router.get("/assets/{asset_id}/resolved-policy")
 async def get_resolved_policy(asset_id: str, network: str | None = Query(default=None)):
     net = _network_param(network)
@@ -772,34 +791,6 @@ async def ptb_derivative_finalize(body: PtbDerivativeFinalizeRequest):
     ]
     recipe = build_derivative_finalize_ptb(pending, parents) if parents else build_original_finalize_ptb(pending)
     return {"recipe": recipe.to_dict()}
-
-
-@router.post("/proposals/{proposal_id}/accept")
-async def accept_proposal(proposal_id: str, network: str | None = Query(default=None)):
-    net = _network_param(network)
-    proposals = detected_relationships_repo.list_for_pending(net, proposal_id)
-    row = next((p for p in proposals if str(p.get("proposal_id")) == proposal_id), None)
-    if not row:
-        with get_db_connection() as conn:
-            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
-                cur.execute(
-                    "SELECT * FROM detected_asset_relationships WHERE network = %s AND proposal_id = %s",
-                    (net, proposal_id),
-                )
-                fetched = cur.fetchone()
-                row = dict(fetched) if fetched else None
-    if not row:
-        raise HTTPException(status_code=404, detail="Proposal not found")
-    config_id = os.getenv("MYSO_POC_CONFIG_ID", "")
-    recipe = build_accept_and_finalize_detected_ptb(
-        config_id=config_id,
-        proposal_id=proposal_id,
-        pending_id=str(row["accused_pending_id"]),
-        parent_asset_id=str(row["original_asset_id"]),
-        license_instance_id=str(row.get("license_instance_id") or row["original_asset_id"]),
-        template_version_id=str(row.get("template_version_id") or row["original_asset_id"]),
-    )
-    return {"network": net, "proposal_id": proposal_id, "recipe": recipe.to_dict()}
 
 
 class MediaAssetRightsPrepareRequest(BaseModel):

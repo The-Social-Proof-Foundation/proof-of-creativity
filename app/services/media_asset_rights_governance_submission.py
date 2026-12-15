@@ -6,8 +6,13 @@ import os
 from typing import Any
 
 from app.chain.move_address import bytes_to_move_hex
-from app.services.media_asset_submission import encode_claim, encode_usage_grant
-from app.services.myso_client import _clock_object_id, _normalize_object_id
+from app.services.media_asset_submission import claim_argument_lists, usage_grant_argument_lists
+from app.services.myso_client import (
+    _clock_object_id,
+    _move_option_string,
+    _move_option_vector_string,
+    _normalize_object_id,
+)
 
 
 def _package_id() -> str:
@@ -98,6 +103,10 @@ def _shared_rights_prefix(
     ]
 
 
+def _claim_grant_args(claims: list[dict[str, Any]], usage_grants: list[dict[str, Any]]) -> list[Any]:
+    return [*claim_argument_lists(claims), *usage_grant_argument_lists(usage_grants)]
+
+
 def build_implement_media_asset_rights_to_beneficiary_move_call(
     *,
     profile: Any,
@@ -111,11 +120,9 @@ def build_implement_media_asset_rights_to_beneficiary_move_call(
     governance_registry_id: str | None = None,
     clock_id: str | None = None,
 ) -> dict[str, Any]:
-    encoded_claims = [encode_claim(c) for c in claims]
-    encoded_grants = [encode_usage_grant(g) for g in usage_grants]
     return _rights_call(
         profile,
-        "implement_media_asset_rights_to_beneficiary",
+        "implement_media_asset_rights_to_beneficiary_from_parts",
         [
             *_shared_rights_prefix(
                 profile,
@@ -125,8 +132,7 @@ def build_implement_media_asset_rights_to_beneficiary_move_call(
                 governance_registry_id=governance_registry_id,
             ),
             _normalize_object_id(vault_id),
-            encoded_claims,
-            encoded_grants,
+            *_claim_grant_args(claims, usage_grants),
             reasoning,
             _normalize_object_id(clock_id or _clock_object_id()),
         ],
@@ -158,11 +164,9 @@ def build_implement_media_asset_rights_to_onchain_username_move_call(
     shard_id = resolve_username_beneficiary_shard_id(
         profile, username, directory_id=directory_id
     )
-    encoded_claims = [encode_claim(c) for c in claims]
-    encoded_grants = [encode_usage_grant(g) for g in usage_grants]
     return _rights_call(
         profile,
-        "implement_media_asset_rights_to_onchain_username",
+        "implement_media_asset_rights_to_onchain_username_from_parts",
         [
             *_shared_rights_prefix(
                 profile,
@@ -174,8 +178,7 @@ def build_implement_media_asset_rights_to_onchain_username_move_call(
             directory_id,
             _normalize_object_id(shard_id),
             _normalize_object_id(beneficiary_id),
-            encoded_claims,
-            encoded_grants,
+            *_claim_grant_args(claims, usage_grants),
             reasoning,
             _normalize_object_id(clock_id or _clock_object_id()),
         ],
@@ -207,11 +210,9 @@ def build_implement_media_asset_rights_to_profile_username_move_call(
     shard_id = resolve_username_beneficiary_shard_id(
         profile, username, directory_id=directory_id
     )
-    encoded_claims = [encode_claim(c) for c in claims]
-    encoded_grants = [encode_usage_grant(g) for g in usage_grants]
     return _rights_call(
         profile,
-        "implement_media_asset_rights_to_profile_username",
+        "implement_media_asset_rights_to_profile_username_from_parts",
         [
             *_shared_rights_prefix(
                 profile,
@@ -225,8 +226,7 @@ def build_implement_media_asset_rights_to_profile_username_move_call(
                 profile, "MYSO_USERNAME_REGISTRY_ID", "username_registry", "UsernameRegistry"
             ),
             _normalize_object_id(profile_id),
-            encoded_claims,
-            encoded_grants,
+            *_claim_grant_args(claims, usage_grants),
             reasoning,
             _normalize_object_id(clock_id or _clock_object_id()),
         ],
@@ -258,11 +258,9 @@ def build_implement_media_asset_rights_to_offchain_identity_move_call(
     shard_id = resolve_username_beneficiary_shard_id(
         profile, username, directory_id=directory_id
     )
-    encoded_claims = [encode_claim(c) for c in claims]
-    encoded_grants = [encode_usage_grant(g) for g in usage_grants]
     return _rights_call(
         profile,
-        "implement_media_asset_rights_to_offchain_identity",
+        "implement_media_asset_rights_to_offchain_identity_from_parts",
         [
             *_shared_rights_prefix(
                 profile,
@@ -274,8 +272,7 @@ def build_implement_media_asset_rights_to_offchain_identity_move_call(
             directory_id,
             _normalize_object_id(shard_id),
             _normalize_object_id(beneficiary_id),
-            encoded_claims,
-            encoded_grants,
+            *_claim_grant_args(claims, usage_grants),
             reasoning,
             _normalize_object_id(clock_id or _clock_object_id()),
         ],
@@ -295,15 +292,10 @@ def build_implement_media_asset_rights_move_call(
     treasury_id: str | None = None,
     clock_id: str | None = None,
 ) -> dict[str, Any]:
-    encoded_claims = [encode_claim(c) for c in claims]
-    encoded_grants = [encode_usage_grant(g) for g in usage_grants]
-    evidence = {"None": None}
-    if evidence_urls:
-        evidence = {"Some": evidence_urls}
     return {
         "packageObjectId": _package_id(),
         "module": "proof_of_creativity",
-        "function": "finalize_media_asset_rights_via_dao",
+        "function": "finalize_media_asset_rights_via_dao_from_parts",
         "typeArguments": [],
         "arguments": [
             _normalize_object_id(config_id or _poc_config_id()),
@@ -311,10 +303,9 @@ def build_implement_media_asset_rights_move_call(
             _normalize_object_id(proposal_id),
             _normalize_object_id(media_asset_id),
             _normalize_object_id(treasury_id or _ecosystem_treasury_id()),
-            encoded_claims,
-            encoded_grants,
-            reasoning,
-            evidence,
+            *_claim_grant_args(claims, usage_grants),
+            _move_option_string(reasoning),
+            _move_option_vector_string(evidence_urls),
             _normalize_object_id(clock_id or _clock_object_id()),
         ],
     }

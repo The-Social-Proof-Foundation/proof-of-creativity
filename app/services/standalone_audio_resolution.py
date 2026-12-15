@@ -21,6 +21,8 @@ class StandaloneAudioAnalysis:
     media_id: str
     highest_similarity_bps: int
     matched_media_ids: tuple[str, ...]
+    # (corpus media_id, similarity percent 0–100) per match, for registration dedup.
+    match_scores: tuple[tuple[str, int], ...] = ()
 
 
 def _hex_bytes(value: str) -> bytes:
@@ -93,11 +95,10 @@ async def fetch_and_analyze_standalone_audio(
             media_id=media_id,
             highest_similarity_bps=highest,
             matched_media_ids=tuple(match.media_id for match in matches),
+            match_scores=tuple(
+                (match.media_id, similarity_float_to_u64_percent(match.similarity_score))
+                for match in matches
+            ),
         )
     finally:
         cleanup_temp_file(path)
-
-
-def requires_relationship_review(analysis: StandaloneAudioAnalysis) -> bool:
-    threshold_bps = int(os.getenv("POC_AUDIO_RELATIONSHIP_REVIEW_BPS", "8500"))
-    return analysis.highest_similarity_bps >= threshold_bps

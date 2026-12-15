@@ -12,7 +12,7 @@ from app.services.media_asset_submission import default_claims, default_usage_gr
 def test_claims_bundle_commitment_roundtrip():
     owner = "0x" + "11" * 32
     claims = default_claims(owner)
-    grants = default_usage_grants(now_ms=1_700_000_000_000)
+    grants = default_usage_grants(effective_from=1_700_000_000_000)
     commitment = compute_claims_bundle_commitment(claims, grants)
     assert len(commitment) == 32
 

@@ -431,12 +431,15 @@ class ChainMediaAsset(Base):
     linked_existing = Column(Boolean, default=False)
     resolve_tx_digest = Column(String(128))
     request_id = Column(String(128))
+    # Similarity-corpus media_id holding this asset's embeddings/fingerprints.
+    corpus_media_id = Column(String(128))
     metadata_json = Column("metadata", JSONB, default=dict)
     registered_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     __table_args__ = (
         Index("idx_chain_media_assets_fingerprint", "network", "fingerprint_commitment"),
+        Index("idx_chain_media_assets_corpus_media", "network", "corpus_media_id"),
     )
 
 
@@ -518,26 +521,6 @@ class DerivativeEdge(Base):
     __table_args__ = (
         Index("idx_derivative_edges_child", "network", "child_asset_id"),
         Index("idx_derivative_edges_parent", "network", "parent_asset_id"),
-    )
-
-
-class DetectedAssetRelationship(Base):
-    __tablename__ = "detected_asset_relationships"
-
-    network = Column(String(20), primary_key=True)
-    proposal_id = Column(String(128), primary_key=True)
-    accused_pending_id = Column(String(128), nullable=False)
-    accused_asset_id = Column(String(128))
-    original_asset_id = Column(String(128), nullable=False)
-    similarity_bps = Column(Integer, nullable=False)
-    status = Column(Integer, default=0)
-    evidence_commitment = Column(String(256))
-    tx_digest = Column(String(128))
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
-    __table_args__ = (
-        Index("idx_detected_relationships_pending", "network", "accused_pending_id"),
     )
 
 

@@ -15,6 +15,7 @@ logger = structlog.get_logger()
 
 POST_CREATED_SUFFIX = "::PostCreatedEvent"
 MEDIA_RESOLUTION_REQUESTED_SUFFIX = "::MediaResolutionRequestedEvent"
+POC_DISPUTE_RESOLVED_SUFFIX = "::PoCDisputeResolvedEvent"
 
 
 def normalize_address(value: str) -> str:
@@ -68,6 +69,20 @@ def is_media_resolution_requested_event(module: str, event_type: str) -> bool:
     return module == "media_asset" and event_type.endswith(MEDIA_RESOLUTION_REQUESTED_SUFFIX)
 
 
+def is_poc_dispute_resolved_event(module: str, event_type: str) -> bool:
+    return module == "proof_of_creativity" and event_type.endswith(POC_DISPUTE_RESOLVED_SUFFIX)
+
+
+def decode_poc_dispute_resolved(contents: bytes) -> dict:
+    """PoCDisputeResolvedEvent starts with `dispute_id: address, post_id: address`."""
+    if len(contents) < 64:
+        raise BcsDecodeError("PoCDisputeResolvedEvent too short")
+    return {
+        "dispute_id": "0x" + contents[:32].hex(),
+        "post_id": "0x" + contents[32:64].hex(),
+    }
+
+
 def extract_chain_events(
     checkpoint: checkpoint_pb2.Checkpoint,
     *,
@@ -112,6 +127,29 @@ def extract_chain_events(
                         transaction_idx=tx_idx,
                         event_idx=event_idx,
                         payload={"event_type": "PostCreatedEvent", **decoded.to_payload()},
+                    )
+                )
+                continue
+
+            if is_poc_dispute_resolved_event(module, event_type):
+                try:
+                    decoded_dispute = decode_poc_dispute_resolved(contents)
+                except BcsDecodeError as exc:
+                    logger.warning(
+                        "PoCDisputeResolvedEvent decode failed",
+                        network=network,
+                        checkpoint=checkpoint_seq,
+                        digest=digest,
+                        error=str(exc),
+                    )
+                    continue
+                results.append(
+                    ExtractedCheckpointEvent(
+                        checkpoint_sequence=checkpoint_seq,
+                        transaction_digest=digest,
+                        transaction_idx=tx_idx,
+                        event_idx=event_idx,
+                        payload={"event_type": "PoCDisputeResolvedEvent", **decoded_dispute},
                     )
                 )
                 continue

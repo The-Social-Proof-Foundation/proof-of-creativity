@@ -21,6 +21,7 @@ from app.services.media_asset_submission import (
     verified_visual_registration_rights,
 )
 from app.chain.bcs_post_created import decode_post_created_event
+from app.services.myso_client import _normalize_object_id as _norm
 from tests.unit.test_bcs_post_created import encode_post_created_media_asset
 
 
@@ -54,16 +55,10 @@ def test_client_upload_resolve_create_post_move_shapes(poc_env):
         ),
     )
     finalize_mc = build_finalize_media_asset_move_call(resolution)
-    assert finalize_mc["function"] == "finalize_media_asset"
+    assert finalize_mc["function"] == "finalize_media_asset_from_parts"
     assert finalize_mc["module"] == "proof_of_creativity"
-    assert len(finalize_mc["arguments"]) == 11
-    claims, grants, splits = finalize_mc["arguments"][7:10]
-    assert "type" not in claims[0]
-    assert "claim_type" in claims[0]
-    assert "claimant" in claims[0]
-    assert "asset_id" in claims[0]
-    assert "type" not in grants[0]
-    assert "type" not in splits[0]
+    assert len(finalize_mc["arguments"]) == 28
+    assert all(not isinstance(item, dict) for item in finalize_mc["arguments"][7])
 
 
 def test_post_created_bcs_carries_media_asset_ids(poc_env):
@@ -96,17 +91,14 @@ def test_composition_analysis_manifest_move_call(poc_env):
         ],
     )
     mc = build_analyze_post_composition_move_call(submission)
-    assert mc["function"] == "analyze_post_composition"
+    assert mc["function"] == "analyze_post_composition_from_parts"
     assert mc["module"] == "proof_of_creativity"
-    analysis = mc["arguments"][6]
-    manifest_opt = mc["arguments"][7]
-    assert "type" not in analysis
-    assert "assets" in analysis
-    assert "type" not in analysis["assets"][0]
-    assert manifest_opt
-    assert "type" not in manifest_opt[0]
-    assert "entries" in manifest_opt[0]
-    assert "type" not in manifest_opt[0]["entries"][0]
+    args = mc["arguments"]
+    # Struct values can't be pure args, so analysis and manifest travel as primitive vectors.
+    assert args[8] == [_norm("0xasset")]
+    assert all(not isinstance(a, dict) for a in args)
+    beneficiaries = args[13]
+    assert beneficiaries == [_norm("0xcreator")]
 
 
 def test_usage_grant_permits_social_post_after_resolution(poc_env):
@@ -139,7 +131,7 @@ def test_oracle_worker_enqueues_composition_when_post_has_assets(poc_env):
     assert parsed.get("enable_poc") is not False
 
 
-def test_pending_first_original_finalize_ptb_shape(poc_env):
+def test_original_finalize_ptb_shape(poc_env):
     from app.services.derivative_graph_submission import (
         PendingAssetInput,
         build_original_finalize_ptb,

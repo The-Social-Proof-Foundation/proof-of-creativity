@@ -57,14 +57,10 @@ def test_submit_finalize_media_asset_move_call_argument_count(poc_env_base):
     )
     mc = build_finalize_media_asset_move_call(resolution)
     assert mc["module"] == "proof_of_creativity"
-    assert mc["function"] == "finalize_media_asset"
-    assert len(mc["arguments"]) == 11
-    claims, grants, splits = mc["arguments"][7], mc["arguments"][8], mc["arguments"][9]
-    assert claims and grants and splits
-    assert "claim_type" in claims[0]
-    assert "claimant" in claims[0]
-    assert "asset_id" in claims[0]
-    _assert_field_maps([claims, grants, splits])
+    assert mc["function"] == "finalize_media_asset_from_parts"
+    assert len(mc["arguments"]) == 28
+    claim_types = mc["arguments"][7]
+    assert claim_types and all(not isinstance(item, dict) for item in claim_types)
 
 
 def test_submit_analyze_post_composition_plain_move_call_argument_count(poc_env_base):
@@ -80,8 +76,8 @@ def test_submit_analyze_post_composition_plain_move_call_argument_count(poc_env_
     )
     mc = build_analyze_post_composition_move_call(submission)
     assert mc["module"] == "proof_of_creativity"
-    assert mc["function"] == "analyze_post_composition"
-    assert len(mc["arguments"]) == 13
+    assert mc["function"] == "analyze_post_composition_from_parts"
+    assert len(mc["arguments"]) == 22
 
 
 def test_submit_analyze_post_composition_sync_move_call_argument_count(poc_env_base, monkeypatch):
@@ -92,8 +88,8 @@ def test_submit_analyze_post_composition_sync_move_call_argument_count(poc_env_b
         spt_pool_id="0xpool",
     )
     mc = build_analyze_post_composition_move_call(submission)
-    assert mc["function"] == "analyze_post_composition_sync_token_pool"
-    assert len(mc["arguments"]) == 15
+    assert mc["function"] == "analyze_post_composition_from_parts_sync_token_pool"
+    assert len(mc["arguments"]) == 24
 
 
 def test_submit_analyze_post_composition_client_wrapper(poc_env_base):
@@ -121,7 +117,7 @@ def test_submit_analyze_post_composition_client_wrapper(poc_env_base):
         client = MySocialClient(wallet=wallet)
         client.submit_analyze_post_composition(move_call)
 
-    assert captured[0]["function"] == "analyze_post_composition"
+    assert captured[0]["function"] == "analyze_post_composition_from_parts"
 
 
 def test_submit_poc_analysis_logs_deprecation(poc_env_base):
@@ -143,7 +139,9 @@ def test_submit_poc_analysis_logs_deprecation(poc_env_base):
     with patch.object(MySocialClient, "_submit_move_call", fake_submit):
         with patch.object(MySocialClient, "fetch_post_fields", lambda self, pid: ({}, None)):
             client = MySocialClient(wallet=wallet)
-            result = client.submit_poc_analysis("0xpost", media_type=2, highest_similarity_score=88)
+            result = client.submit_poc_analysis(
+                "0xpost", media_type=2, highest_similarity_score=88, original_creator=None
+            )
 
     assert captured[0]["function"] == "analyze_and_update_post"
     assert result["move_function"] == "analyze_and_update_post"

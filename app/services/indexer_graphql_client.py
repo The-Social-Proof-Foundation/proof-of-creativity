@@ -49,14 +49,6 @@ def fetch_media_asset(profile: NetworkProfile, asset_id: str) -> dict[str, Any] 
           commercialAllowed
           attributionRequired
         }
-        detectedRelationships {
-          proposalId
-          accusedPendingId
-          accusedAssetId
-          originalAssetId
-          similarityBps
-          status
-        }
       }
     }
     """

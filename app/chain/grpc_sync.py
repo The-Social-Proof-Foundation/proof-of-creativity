@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timezone
 
 import structlog
@@ -25,7 +26,6 @@ from app.chain.grpc_v2_client import GrpcV2Client
 from app.db.oracle_repository import (
     ChainPostRepository,
     CheckpointRepository,
-    DetectedRelationshipRepository,
     DerivativeEdgeRepository,
     JobRepository,
     MediaAssetRepository,
@@ -36,6 +36,18 @@ from app.network_config import load_network_profile
 from app.services.events import event_bus
 
 logger = structlog.get_logger()
+
+
+def _oracle_submitter_address() -> str:
+    explicit = os.getenv("MYSO_POC_ORACLE_ADDRESS", "").strip().lower()
+    if explicit:
+        return explicit
+    try:
+        from app.services.myso_wallet import load_oracle_wallet
+
+        return load_oracle_wallet().get_address().strip().lower()
+    except Exception:
+        return ""
 
 
 class GrpcSyncService:
@@ -53,7 +65,6 @@ class GrpcSyncService:
         self.media_assets = MediaAssetRepository()
         self.pending_assets = PendingDerivativeAssetRepository()
         self.derivative_edges = DerivativeEdgeRepository()
-        self.detected_relationships = DetectedRelationshipRepository()
         self.post_enforcement = PostEnforcementSnapshotRepository()
 
     def _compute_lag(self) -> int:
@@ -160,6 +171,17 @@ class GrpcSyncService:
                 await asyncio.sleep(self.profile.grpc_sync.poll_interval_seconds)
 
     async def _handle_event(self, event) -> None:
+        if event.event_type == "PoCDisputeResolvedEvent":
+            post_id = str((event.payload or {}).get("post_id") or "")
+            if post_id:
+                released = self.jobs.release_dispute_deferred(self.network, post_id)
+                logger.info(
+                    "Released composition jobs after PoC dispute resolved",
+                    network=self.network,
+                    post_id=post_id,
+                    released=released,
+                )
+            return
         if event.event_type == "MediaResolutionRequestedEvent":
             await self._handle_media_resolution_requested(event)
             return
@@ -174,7 +196,6 @@ class GrpcSyncService:
             "EmbeddedBindingRecordedEvent",
             "UsageDecisionRefreshedEvent",
             "ContainerUsageDeniedEvent",
-            "RelationshipFinalizedEvent",
         }:
             await self._handle_enforcement_or_policy_event(event)
             return
@@ -260,22 +281,6 @@ class GrpcSyncService:
     async def _handle_enforcement_or_policy_event(self, event) -> None:
         payload = dict(event.payload or {})
         post_id = str(payload.get("post_id") or payload.get("container_id") or "")
-        if event.event_type == "RelationshipFinalizedEvent":
-            proposal_id = str(payload.get("proposal_id") or "")
-            if proposal_id:
-                self.detected_relationships.upsert(
-                    self.network,
-                    {
-                        "proposal_id": proposal_id,
-                        "accused_pending_id": str(payload.get("accused_pending_id") or ""),
-                        "accused_asset_id": payload.get("accused_asset_id"),
-                        "original_asset_id": str(payload.get("original_asset_id") or ""),
-                        "similarity_bps": int(payload.get("similarity_bps") or 0),
-                        "status": 3,
-                        "tx_digest": event.transaction_digest,
-                    },
-                )
-            return
         if not post_id:
             return
         snapshot = self.post_enforcement.get(self.network, post_id) or {
@@ -304,6 +309,15 @@ class GrpcSyncService:
         payload = dict(event.payload or {})
         request_id = payload.get("request_id")
         if not request_id:
+            return
+        # The post worker submits this request and finalizes it itself.
+        oracle = _oracle_submitter_address()
+        submitter = str(payload.get("submitter") or "").strip().lower()
+        if oracle and submitter and submitter.removeprefix("0x") == oracle.removeprefix("0x"):
+            logger.info(
+                "Skipping resolve_media_asset; oracle already finalizes its own request",
+                request_id=request_id,
+            )
             return
         job_id = self.jobs.enqueue(
             self.network,
@@ -418,6 +432,7 @@ class GrpcSyncService:
                     "submitter": parsed.get("creator") or parsed.get("owner") or "",
                     "media_urls": media_urls,
                     "storage_asset_id": first.get("storage_asset_id") or "",
+                    "parent_post_id": parsed.get("parent_post_id"),
                     "spt_id": parsed.get("spt_id"),
                     "tx_digest": event.transaction_digest,
                     "platform_id": platform_id,

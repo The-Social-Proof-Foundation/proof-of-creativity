@@ -14,7 +14,6 @@ from app.services.derivative_graph_submission import (
     build_finalize_pending_as_original_move_call,
     build_materialize_initial_resolved_policy_move_call,
     build_original_finalize_ptb,
-    build_propose_detected_relationship_move_call,
 )
 
 
@@ -61,13 +60,6 @@ def test_policy_and_discovery_builders(poc_env):
     assert build_materialize_initial_resolved_policy_move_call("0xasset")["function"] == "materialize_initial_resolved_policy"
     assert build_finalize_derivative_asset_move_call("0xpending")["function"] == "finalize_derivative_asset"
     assert build_finalize_pending_as_original_move_call("0xpending")["function"] == "finalize_pending_as_original"
-    propose = build_propose_detected_relationship_move_call(
-        config_id="0xconfig",
-        accused_pending_id="0xpending",
-        original_asset_id="0xorig",
-        similarity_bps=9000,
-    )
-    assert propose["function"] == "propose_detected_relationship"
     edge = build_add_derivative_parent_edge_to_pending_move_call(
         pending_id="0xpending",
         parent_asset_id="0xparent",

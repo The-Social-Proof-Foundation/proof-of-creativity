@@ -14,11 +14,24 @@ def _strip_hex(value: str) -> str:
 def _metadata_dict(metadata_json: str | None) -> dict[str, Any] | None:
     if not metadata_json or not str(metadata_json).strip():
         return None
-    try:
-        data = json.loads(metadata_json)
-    except (json.JSONDecodeError, TypeError):
+    text = str(metadata_json).strip()
+    # `myso client call` stores the backslashes from a Move string literal, so the
+    # on-chain value is {\"content_commitment\":...} rather than JSON.
+    for _ in range(3):
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            if '\\"' not in text:
+                return None
+            text = text.replace('\\"', '"')
+            continue
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, str):
+            text = data
+            continue
         return None
-    return data if isinstance(data, dict) else None
+    return None
 
 
 def parse_post_metadata_commitments(metadata_json: str | None) -> dict[str, str] | None:
@@ -191,6 +204,7 @@ def parse_post_created(payload: dict[str, Any]) -> dict[str, Any] | None:
         "monetization_status": payload.get("monetization_status"),
         "spt_id": payload.get("spt_id"),
         "metadata_json": payload.get("metadata_json"),
+        "parent_post_id": str(payload["parent_post_id"]) if payload.get("parent_post_id") else None,
     }
 
 

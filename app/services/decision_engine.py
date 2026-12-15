@@ -171,3 +171,25 @@ class DecisionEngine:
             off_network=analysis.off_network,
             identity_hash=analysis.identity_hash,
         )
+
+
+def redirect_share_bps(
+    cfg: dict,
+    *,
+    license_compensation_bps: int | None = None,
+    embedded_audio_only: bool = False,
+) -> int:
+    """Share of the creator-attributable pool owed to a lineage parent, from on-chain config.
+
+    A license's `compensation_bps` wins when one governs the use. Otherwise an
+    embedded-audio-only match uses `video_embedded_audio_redirect_bps` and any other
+    match uses `revenue_redirect_percentage`. The contract still caps embedded sources at
+    `max_embedded_asset_redirect_bps`, so no cap is applied here.
+    """
+    if license_compensation_bps is not None:
+        return max(0, min(10_000, int(license_compensation_bps)))
+    if embedded_audio_only:
+        return max(0, min(10_000, int(cfg.get("video_embedded_audio_redirect_bps") or 3000)))
+    pct = cfg.get("revenue_redirect_percentage")
+    pct = 100 if pct is None else int(pct)
+    return max(0, min(10_000, pct * 100))

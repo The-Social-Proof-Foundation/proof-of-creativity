@@ -92,6 +92,16 @@ class TransactionSubmitter:
             raise RuntimeError("MySocial client unavailable for chain writes")
         return self.client.submit_move_call(move_call_data)
 
+    def submit_move_call_batch(self, move_calls: list[dict]) -> dict:
+        if not self.writes_enabled:
+            return self._mock_tx(
+                "batch:" + ",".join(str(mc.get("function")) for mc in move_calls),
+                {"calls": [mc.get("arguments", []) for mc in move_calls]},
+            )
+        if not self.client:
+            raise RuntimeError("MySocial client unavailable for chain writes")
+        return self.client.submit_move_call_batch(move_calls)
+
     def submit_ptb(self, steps: list[dict]) -> dict:
         fn = "ptb"
         if not self.writes_enabled:

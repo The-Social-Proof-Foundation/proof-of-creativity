@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -30,6 +29,23 @@ def test_parse_post_metadata_commitments_from_snake_case():
     assert parsed["content_commitment"] == "abc"
     assert parsed["observed_fingerprint_commitment"] == "def"
     assert parsed["asset_id"] == "vid-123"
+
+
+def test_parse_post_metadata_commitments_from_escaped_move_literal():
+    meta = (
+        '{\\"content_commitment\\":\\"9b43b478e512ddf3564fd70c4cf51dfc38805b2969a4d800ffd3a480020d4935\\",'
+        '\\"observed_fingerprint_commitment\\":\\"b3bd6d61ee9f375bfc5ea5ec163342876649d0fb3122b7a76a4ae556131892e0\\"}'
+    )
+    parsed = parse_post_metadata_commitments(meta)
+    assert parsed is not None
+    assert parsed["content_commitment"].startswith("9b43b478")
+    plan = plan_post_media_jobs(
+        media_urls=["https://example.test/a.png"],
+        media_types=[1],
+        media_asset_ids=[],
+        metadata_json=meta,
+    )
+    assert plan["action"] == "resolve_post_media"
 
 
 def test_parse_post_metadata_commitments_missing_fields():
@@ -130,115 +146,3 @@ def test_extract_media_asset_resolved_id_from_event():
     }
     assert extract_media_asset_resolved_id(tx) == "0xasset"
     assert extract_event_field(tx, "MediaAssetResolvedEvent", "media_asset_id") == "0xasset"
-
-
-@pytest.mark.asyncio
-async def test_resolve_post_media_enqueues_composition():
-    from app.workers import oracle_worker as ow
-
-    worker = ow.OracleWorker.__new__(ow.OracleWorker)
-    worker.network = "localnet"
-    worker.submitter = MagicMock()
-    worker.jobs = MagicMock()
-    worker.pending_assets = MagicMock()
-    worker.pending_assets.find_by_request.return_value = None
-    worker.fingerprint_obs = MagicMock()
-    worker.fingerprint_obs.find_asset_for_fingerprint.return_value = None
-    worker.media_assets = MagicMock()
-    worker.media_assets.find_by_fingerprint.return_value = None
-
-    worker.submitter.submit_move_call.return_value = {
-        "tx_hash": "0xsubmit",
-        "events": [
-            {
-                "type": "::MediaResolutionRequestedEvent",
-                "parsedJson": {"fields": {"request_id": "0xreq"}},
-            }
-        ],
-    }
-    worker.submitter.submit_finalize_media_asset.return_value = {
-        "tx_hash": "0xfinalize",
-        "events": [
-            {
-                "type": "::MediaAssetResolvedEvent",
-                "parsedJson": {"fields": {"media_asset_id": "0xcanonical"}},
-            }
-        ],
-    }
-
-    with patch.object(ow, "_pending_first_enabled", return_value=False):
-        with patch.object(ow.event_bus, "publish", new_callable=AsyncMock):
-            await worker._process_resolve_post_media(
-                {
-                    "post_id": "0xpost",
-                    "payload": {
-                        "post_id": "0xpost",
-                        "content_commitment": "aa" * 16,
-                        "observed_fingerprint_commitment": "bb" * 16,
-                        "media_type": 2,
-                        "submitter": "0xowner",
-                    },
-                }
-            )
-
-    worker.jobs.enqueue.assert_called_once()
-    call_kwargs = worker.jobs.enqueue.call_args.kwargs
-    assert call_kwargs["job_type"] == "analyze_composition"
-    assert call_kwargs["payload"]["media_asset_ids"] == ["0xcanonical"]
-
-
-@pytest.mark.asyncio
-async def test_resolve_post_media_keeps_existing_ids_and_new_clips():
-    from app.workers import oracle_worker as ow
-
-    worker = ow.OracleWorker.__new__(ow.OracleWorker)
-    worker.network = "localnet"
-    worker.submitter = MagicMock()
-    worker.jobs = MagicMock()
-    worker.pending_assets = MagicMock()
-    worker.pending_assets.find_by_request.return_value = None
-    worker.fingerprint_obs = MagicMock()
-    worker.fingerprint_obs.find_asset_for_fingerprint.return_value = None
-    worker.media_assets = MagicMock()
-    worker.media_assets.find_by_fingerprint.return_value = None
-    worker.submitter.submit_move_call.return_value = {
-        "tx_hash": "0xsubmit",
-        "events": [
-            {
-                "type": "::MediaResolutionRequestedEvent",
-                "parsedJson": {"fields": {"request_id": "0xreq"}},
-            }
-        ],
-    }
-    worker.submitter.submit_finalize_media_asset.return_value = {
-        "tx_hash": "0xfinalize",
-        "events": [
-            {
-                "type": "::MediaAssetResolvedEvent",
-                "parsedJson": {"fields": {"media_asset_id": "0xvideo"}},
-            }
-        ],
-    }
-
-    with patch.object(ow, "_pending_first_enabled", return_value=False):
-        with patch.object(ow.event_bus, "publish", new_callable=AsyncMock):
-            await worker._process_resolve_post_media(
-                {
-                    "post_id": "0xpost",
-                    "payload": {
-                        "post_id": "0xpost",
-                        "existing_media_asset_ids": ["0xsoundtrack"],
-                        "clips": [
-                            {
-                                "content_commitment": "aa" * 16,
-                                "observed_fingerprint_commitment": "bb" * 16,
-                                "media_type": 2,
-                            }
-                        ],
-                        "submitter": "0xowner",
-                    },
-                }
-            )
-
-    ids = worker.jobs.enqueue.call_args.kwargs["payload"]["media_asset_ids"]
-    assert ids == ["0xsoundtrack", "0xvideo"]

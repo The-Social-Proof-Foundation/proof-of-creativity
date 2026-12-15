@@ -21,9 +21,55 @@ logger = structlog.get_logger()
 
 _BIP39 = Mnemonic("english")
 
+# MySo SignatureScheme flags (myso-types `SignatureScheme::flag`).
+_SCHEME_FLAGS = {"ed25519": 0x00, "secp256k1": 0x01, "secp256r1": 0x02, "mldsa65": 0x07}
+_FLAG_SCHEMES = {flag: scheme for scheme, flag in _SCHEME_FLAGS.items()}
+
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_MYSO_PRIVKEY_HRP = "mysoprivkey"
+
+
+def _bech32_polymod(values) -> int:
+    generator = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = (chk & 0x1FFFFFF) << 5 ^ value
+        for i in range(5):
+            chk ^= generator[i] if ((top >> i) & 1) else 0
+    return chk
+
+
+def _decode_mysoprivkey(value: str) -> bytes:
+    """Decode a `mysoprivkey1...` string (BIP-173 Bech32) into `flag || privkey`."""
+    value = value.strip().lower()
+    sep = value.rfind("1")
+    hrp, data_part = value[:sep], value[sep + 1:]
+    if hrp != _MYSO_PRIVKEY_HRP or len(data_part) < 7:
+        raise ValueError("not a mysoprivkey1... string")
+    try:
+        data = [_BECH32_CHARSET.index(c) for c in data_part]
+    except ValueError as exc:
+        raise ValueError("invalid Bech32 character in mysoprivkey") from exc
+    hrp_expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    if _bech32_polymod(hrp_expanded + data) != 1:
+        raise ValueError("invalid mysoprivkey checksum")
+
+    acc, bits, out = 0, 0, bytearray()
+    for value5 in data[:-6]:
+        acc = (acc << 5) | value5
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+    if bits >= 5 or (acc << (8 - bits)) & 0xFF:
+        raise ValueError("invalid mysoprivkey padding")
+    return bytes(out)
+
 class MySocialWallet:
     """
     MySocial wallet with custom derivation paths
+    - mldsa65: private-key only (32-byte FIPS 204 seed), no mnemonic path
     - ed25519: m/44'/6976'/{account}'/{change}'/{address}'
     - secp256k1: m/54'/6976'/{account}'/{change}/{address}
     - secp256r1: m/74'/6976'/{account}'/{change}/{address}
@@ -35,45 +81,40 @@ class MySocialWallet:
         
         Args:
             mnemonic: BIP39 mnemonic phrase
-            private_key: Hex-encoded private key
-            curve: "secp256k1" or "secp256r1"
+            private_key: `mysoprivkey1...`, or hex/Base64 of `flag || privkey` or a bare 32-byte key
+            curve: "ed25519", "secp256k1", "secp256r1" or "mldsa65". Ignored when the key carries
+                a scheme flag, which always wins.
         """
         self.curve = curve
         self.private_key_hex = None
         self.address = None
-        
+        self._mldsa_keys: Optional[tuple[bytes, bytes]] = None
+
         if private_key:
-            # Handle different MySocial private key formats
-            if private_key.startswith("0x"):
-                # Already hex
-                self.private_key_hex = private_key
-            elif all(c in '0123456789abcdefABCDEF' for c in private_key):
-                # Hex without 0x prefix
-                self.private_key_hex = f"0x{private_key}"
-            elif private_key.startswith("mysoprivkey"):
-                # Bech32 format (MySocial wallet export)
-                raise ValueError("Bech32 'mysoprivkey' format not yet supported. Please use raw hex or Base64.")
+            private_key = private_key.strip()
+            hex_body = private_key[2:] if private_key.startswith("0x") else private_key
+            if private_key.startswith(_MYSO_PRIVKEY_HRP):
+                self._load_flagged_key(_decode_mysoprivkey(private_key))
+            elif hex_body and all(c in "0123456789abcdefABCDEF" for c in hex_body):
+                raw = bytes.fromhex(hex_body)
+                if len(raw) == 33:
+                    self._load_flagged_key(raw)
+                else:
+                    self.private_key_hex = "0x" + hex_body
             else:
-                # Try Base64 decoding (common MySocial export format)
                 try:
-                    import base64
-                    decoded = base64.b64decode(private_key)
-                    # MySocial keys: 1-byte flag (0x00, 0x01, 0x02) + 32-byte private key
-                    if len(decoded) == 33:
-                        flag = decoded[0]
-                        private_key_bytes = decoded[1:]  # Remove flag byte
-                        self.private_key_hex = "0x" + private_key_bytes.hex()
-                        logger.debug("Decoded Base64 key", flag=flag, curve=curve)
-                    elif len(decoded) == 32:
-                        # Raw 32-byte key (no flag)
-                        self.private_key_hex = "0x" + decoded.hex()
-                    else:
-                        raise ValueError(f"Unexpected key length: {len(decoded)} bytes")
+                    decoded = base64.b64decode(private_key, validate=True)
                 except Exception as e:
-                    raise ValueError(f"Invalid private key format (expected hex or Base64): {e}")
-            
+                    raise ValueError(f"Invalid private key format (expected mysoprivkey, hex or Base64): {e}")
+                if len(decoded) == 33:
+                    self._load_flagged_key(decoded)
+                elif len(decoded) == 32:
+                    self.private_key_hex = "0x" + decoded.hex()
+                else:
+                    raise ValueError(f"Unexpected key length: {len(decoded)} bytes")
+
             self._derive_address()
-            logger.info("MySocial wallet initialized from private key", curve=curve)
+            logger.info("MySocial wallet initialized from private key", curve=self.curve)
             
         elif mnemonic:
             # Derive from mnemonic with MySocial path
@@ -83,6 +124,27 @@ class MySocialWallet:
         else:
             raise ValueError("Must provide either mnemonic or private_key")
     
+    def _load_flagged_key(self, blob: bytes) -> None:
+        """Load a keystore-style `flag || privkey` blob; the flag selects the scheme."""
+        scheme = _FLAG_SCHEMES.get(blob[0])
+        if scheme is None:
+            raise ValueError(f"Unsupported key scheme flag: {blob[0]:#04x}")
+        if scheme != self.curve:
+            logger.info("Key scheme flag overrides configured curve", configured=self.curve, scheme=scheme)
+        self.curve = scheme
+        self.private_key_hex = "0x" + blob[1:].hex()
+
+    def _mldsa65_keys(self) -> tuple[bytes, bytes]:
+        """(public_key, expanded_signing_key) for the 32-byte FIPS 204 seed, expanded once."""
+        if self._mldsa_keys is None:
+            from dilithium_py.ml_dsa import ML_DSA_65
+
+            seed = bytes.fromhex(self.private_key_hex.replace("0x", ""))
+            if len(seed) != 32:
+                raise ValueError(f"ML-DSA-65 private key must be the 32-byte seed, got {len(seed)} bytes")
+            self._mldsa_keys = ML_DSA_65.key_derive(seed)
+        return self._mldsa_keys
+
     def _init_from_mnemonic(self, mnemonic: str, account: int = 0, change: int = 0, address_index: int = 0):
         """Initialize wallet from mnemonic with MySocial derivation path"""
         if not _BIP39.check(mnemonic):
@@ -98,6 +160,8 @@ class MySocialWallet:
             self.private_key_hex = self._derive_mnemonic_secp_via_bip_utils(
                 seed, account, change, address_index
             )
+        elif self.curve == "mldsa65":
+            raise ValueError("Mnemonic derivation is not supported for mldsa65; set MYSO_ORACLE_PRIVATE_KEY")
         else:
             raise ValueError(f"Unsupported curve: {self.curve}")
 
@@ -178,6 +242,14 @@ class MySocialWallet:
             flag_and_pubkey = bytes([0x02]) + pub_key_bytes  # 0x02 = secp256r1 flag
             address_bytes = hashlib.blake2b(flag_and_pubkey, digest_size=32).digest()
             self.address = "0x" + address_bytes.hex()
+
+        elif self.curve == "mldsa65":
+            pub_key_bytes, _ = self._mldsa65_keys()
+            address_bytes = hashlib.blake2b(bytes([0x07]) + pub_key_bytes, digest_size=32).digest()
+            self.address = "0x" + address_bytes.hex()
+
+        else:
+            raise ValueError(f"Unsupported curve: {self.curve}")
     
     def sign_transaction(self, message: bytes) -> str:
         """
@@ -195,6 +267,8 @@ class MySocialWallet:
             return self._sign_secp256k1(message)
         elif self.curve == "secp256r1":
             return self._sign_secp256r1(message)
+        elif self.curve == "mldsa65":
+            return self._sign_mldsa65(message)
         else:
             raise ValueError(f"Unsupported curve: {self.curve}")
 
@@ -208,7 +282,7 @@ class MySocialWallet:
         message = intent + base64.b64decode(tx_bytes_b64)
         signature_hex = self.sign_transaction(message)
         signature_bytes = bytes.fromhex(signature_hex)
-        flag = {"ed25519": 0, "secp256k1": 1, "secp256r1": 2}[self.curve]
+        flag = _SCHEME_FLAGS[self.curve]
         public_key_bytes = bytes.fromhex(self.get_public_key())
         return base64.b64encode(bytes([flag]) + signature_bytes + public_key_bytes).decode()
     
@@ -250,6 +324,14 @@ class MySocialWallet:
         signature = signing_key.sign_digest(message_hash, sigencode=sigencode_string)
         return signature.hex()
     
+    def _sign_mldsa65(self, message: bytes) -> str:
+        """Sign with ML-DSA-65 (FIPS 204), matching fastcrypto-pq: hedged, empty context."""
+        from dilithium_py.ml_dsa import ML_DSA_65
+
+        _, signing_key = self._mldsa65_keys()
+        message_hash = hashlib.blake2b(message, digest_size=32).digest()
+        return ML_DSA_65.sign(signing_key, message_hash, ctx=b"").hex()
+
     def get_address(self) -> str:
         """Get wallet address"""
         return self.address
@@ -272,6 +354,11 @@ class MySocialWallet:
             signing_key = SigningKey.from_string(private_key_bytes, curve=NIST256p)
             verifying_key = signing_key.get_verifying_key()
             return verifying_key.to_string().hex()
+
+        elif self.curve == "mldsa65":
+            return self._mldsa65_keys()[0].hex()
+
+        raise ValueError(f"Unsupported curve: {self.curve}")
     
     @staticmethod
     def generate_mnemonic() -> str:
@@ -284,9 +371,11 @@ def load_oracle_wallet() -> MySocialWallet:
     Load oracle wallet from environment variables
     
     Environment variables:
-    - MYSO_ORACLE_PRIVATE_KEY: Direct private key (Base64 or hex)
-    - MYSO_ORACLE_MNEMONIC: BIP39 mnemonic
-    - MYSO_ORACLE_CURVE: "ed25519", "secp256k1", or "secp256r1" (default: ed25519)
+    - MYSO_ORACLE_PRIVATE_KEY: mysoprivkey1..., or Base64/hex of flag || privkey. The flag picks
+      the scheme, so an ML-DSA-65 keystore export needs no MYSO_ORACLE_CURVE.
+    - MYSO_ORACLE_MNEMONIC: BIP39 mnemonic (not for mldsa65)
+    - MYSO_ORACLE_CURVE: scheme for flagless keys: "ed25519", "secp256k1", "secp256r1" or
+      "mldsa65" (default: ed25519)
     """
     private_key = os.getenv("MYSO_ORACLE_PRIVATE_KEY")
     mnemonic = os.getenv("MYSO_ORACLE_MNEMONIC")
@@ -300,9 +389,9 @@ def load_oracle_wallet() -> MySocialWallet:
     else:
         wallet = MySocialWallet(mnemonic=mnemonic, curve=curve)
     
-    logger.info("Oracle wallet loaded", 
-               address=wallet.get_address(), 
-               curve=curve)
+    logger.info("Oracle wallet loaded",
+               address=wallet.get_address(),
+               curve=wallet.curve)
     
     return wallet
 
