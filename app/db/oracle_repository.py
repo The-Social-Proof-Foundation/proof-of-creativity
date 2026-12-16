@@ -341,6 +341,22 @@ class JobRepository:
                 conn.commit()
                 return int(count or 0)
 
+    def requeue_failed_matching(self, network: str, error_substring: str) -> int:
+        """Return failed jobs whose last_error contains `error_substring` to pending."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE oracle_jobs
+                    SET status = 'pending', attempts = 0, updated_at = NOW()
+                    WHERE network = %s AND status = 'failed' AND last_error LIKE %s
+                    """,
+                    (network, f"%{error_substring}%"),
+                )
+                count = cur.rowcount
+                conn.commit()
+        return count
+
     def complete(
         self,
         job_id: str,

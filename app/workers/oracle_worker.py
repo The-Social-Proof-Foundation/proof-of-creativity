@@ -220,6 +220,11 @@ class OracleWorker:
     async def run_forever(self) -> None:
         logger.info("Oracle worker started", network=self.network)
         sem = asyncio.Semaphore(self.settings.oracle_worker_concurrency)
+        # HLS playback URLs used to be downloaded as bare playlists, which failed with this
+        # error; media_fetcher now remuxes them, so give those jobs another run.
+        requeued = self.jobs.requeue_failed_matching(self.network, "No video stream found in file")
+        if requeued:
+            logger.warning("Requeued jobs that failed on HLS playlists", network=self.network, count=requeued)
         if POC_GOV_IMPLEMENT_ENABLED:
             asyncio.create_task(self._poll_media_asset_rights_governance())
         while True:
