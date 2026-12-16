@@ -1,0 +1,69 @@
+"""Run the chain sync and oracle workers inside the API process.
+
+For single-service deploys (Railway) where only the API is started. Each worker
+gets its own thread and event loop: the oracle worker does CPU-heavy media
+analysis that would otherwise stall API requests on the server loop.
+Run only one API replica with this on, or workers will sync and process twice.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from typing import Awaitable, Callable
+
+import structlog
+
+logger = structlog.get_logger()
+
+_RESTART_DELAY_SECS = 15
+_started = False
+
+
+def workers_in_api_enabled() -> bool:
+    return os.getenv("POC_RUN_WORKERS_IN_API", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+async def _run_sync() -> None:
+    from app.network_config import active_networks
+
+    networks = active_networks()
+    if os.getenv("POC_SYNC_MODE", "grpc").strip().lower() == "indexer":
+        from app.chain.indexer_sync import run_indexer_sync_for_network
+
+        await asyncio.gather(*(run_indexer_sync_for_network(n) for n in networks))
+        return
+    from app.workers.grpc_sync_worker import run_grpc_sync_workers
+
+    await run_grpc_sync_workers(networks)
+
+
+async def _run_oracle() -> None:
+    from app.network_config import active_networks
+    from app.workers.oracle_worker import run_oracle_workers
+
+    await run_oracle_workers(active_networks())
+
+
+def _supervise(name: str, main: Callable[[], Awaitable[None]]) -> None:
+    while True:
+        try:
+            asyncio.run(main())
+            logger.warning("In-process worker exited; restarting", worker=name)
+        except Exception as exc:
+            logger.error("In-process worker crashed; restarting", worker=name, error=str(exc))
+        time.sleep(_RESTART_DELAY_SECS)
+
+
+def start_workers_in_api() -> bool:
+    """Start the sync and oracle workers on daemon threads. Returns whether they started."""
+    global _started
+    if _started or not workers_in_api_enabled():
+        return False
+    _started = True
+    for name, main in (("grpc-sync", _run_sync), ("oracle-worker", _run_oracle)):
+        threading.Thread(target=_supervise, args=(name, main), name=f"poc-{name}", daemon=True).start()
+    logger.info("Started sync and oracle workers inside the API process")
+    return True

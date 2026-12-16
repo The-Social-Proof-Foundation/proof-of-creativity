@@ -1,3 +1,4 @@
+import asyncio
 import os
 import structlog
 import time
@@ -141,11 +142,22 @@ async def lifespan(app: FastAPI):
         from app.api.ws.hub import ws_hub
         from app.services.events import event_bus
 
+        api_loop = asyncio.get_running_loop()
+
         async def _forward_to_ws(event_type: str, message: dict) -> None:
-            await ws_hub.broadcast(event_type, message)
+            # Workers started in-process publish from their own thread's loop; sockets
+            # belong to the API loop, so hand the broadcast over instead of awaiting it here.
+            if asyncio.get_running_loop() is api_loop:
+                await ws_hub.broadcast(event_type, message)
+            else:
+                asyncio.run_coroutine_threadsafe(ws_hub.broadcast(event_type, message), api_loop)
 
         event_bus.subscribe_all(_forward_to_ws)
         logger.info("✅ Oracle WebSocket event bus wired")
+
+        from app.workers.in_process import start_workers_in_api
+
+        start_workers_in_api()
 
     except Exception as e:
         logger.error("Failed to initialize application", error=str(e))

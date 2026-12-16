@@ -3,7 +3,7 @@ import psycopg2
 import structlog
 from typing import List, Any, Dict, Optional, Tuple
 from psycopg2 import extras
-from psycopg2.pool import SimpleConnectionPool
+from psycopg2.pool import ThreadedConnectionPool
 from contextlib import contextmanager
 import uuid
 from datetime import datetime, timedelta
@@ -46,7 +46,8 @@ def initialize_connection_pool():
     global _connection_pool
     if _connection_pool is None:
         try:
-            _connection_pool = SimpleConnectionPool(
+            # Threaded: the sync and oracle workers can run on their own threads in the API process.
+            _connection_pool = ThreadedConnectionPool(
                 MIN_CONNECTIONS, 
                 MAX_CONNECTIONS, 
                 DB_DSN
