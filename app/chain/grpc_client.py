@@ -173,22 +173,28 @@ class GrpcChainClient:
         end_seq: int,
     ) -> AsyncIterator[tuple[int, object]]:
         batch_size = max(1, self.profile.grpc_sync.checkpoint_catchup_batch_size)
+
+        async def fetch(current: int):
+            try:
+                return await client.fetch_checkpoint_async(current)
+            except grpc.RpcError as exc:
+                if exc.code() == grpc.StatusCode.NOT_FOUND:
+                    logger.debug(
+                        "Checkpoint not found, advancing",
+                        network=self.network,
+                        checkpoint=current,
+                    )
+                    return None
+                raise
+
         seq = start_seq
         while seq <= end_seq:
             batch_end = min(end_seq, seq + batch_size - 1)
-            for current in range(seq, batch_end + 1):
-                checkpoint = None
-                try:
-                    checkpoint = await client.fetch_checkpoint_async(current)
-                except grpc.RpcError as exc:
-                    if exc.code() == grpc.StatusCode.NOT_FOUND:
-                        logger.debug(
-                            "Checkpoint not found, advancing",
-                            network=self.network,
-                            checkpoint=current,
-                        )
-                    else:
-                        raise
+            # Fetch the whole batch concurrently, then yield in order so the cursor
+            # only ever advances past checkpoints that were fully processed.
+            sequences = range(seq, batch_end + 1)
+            checkpoints = await asyncio.gather(*(fetch(current) for current in sequences))
+            for current, checkpoint in zip(sequences, checkpoints):
                 yield current, checkpoint
             seq = batch_end + 1
 

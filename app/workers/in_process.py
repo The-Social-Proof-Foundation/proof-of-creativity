@@ -31,9 +31,19 @@ def workers_in_api_enabled() -> bool:
     return bool(os.getenv("RAILWAY_SERVICE_ID"))
 
 
+_SYNC_FETCH_THREADS = 32
+
+
 async def _run_sync() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     from app.network_config import active_networks
 
+    # Catch-up fetches a batch of checkpoints at once via asyncio.to_thread; the default
+    # pool is min(32, cpus + 4) threads, which caps that at 6 on a 2-CPU container.
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(max_workers=_SYNC_FETCH_THREADS, thread_name_prefix="poc-sync-fetch")
+    )
     networks = active_networks()
     if os.getenv("POC_SYNC_MODE", "grpc").strip().lower() == "indexer":
         from app.chain.indexer_sync import run_indexer_sync_for_network

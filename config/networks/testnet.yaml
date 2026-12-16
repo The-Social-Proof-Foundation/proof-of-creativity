@@ -31,4 +31,5 @@ grpc_sync:
   batch_size: 1000
   poll_interval_seconds: 10
   max_pagination_iterations: 50
-  checkpoint_catchup_batch_size: 10
+  # Fetched concurrently during catch-up.
+  checkpoint_catchup_batch_size: 32
