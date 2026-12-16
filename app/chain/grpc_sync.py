@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from datetime import datetime, timezone
 
 import structlog
@@ -37,6 +38,8 @@ from app.services.events import event_bus
 
 logger = structlog.get_logger()
 
+_CURSOR_SAVE_INTERVAL_SECS = 2.0
+
 
 def _oracle_submitter_address() -> str:
     explicit = os.getenv("MYSO_POC_ORACLE_ADDRESS", "").strip().lower()
@@ -62,18 +65,27 @@ class GrpcSyncService:
         self.checkpoints = CheckpointRepository()
         self.jobs = JobRepository()
         self.last_event_at: datetime | None = None
+        self._last_saved_checkpoint: int | None = None
+        self._last_save_monotonic = 0.0
+        self._events_since_save = False
         self.media_assets = MediaAssetRepository()
         self.pending_assets = PendingDerivativeAssetRepository()
         self.derivative_edges = DerivativeEdgeRepository()
         self.post_enforcement = PostEnforcementSnapshotRepository()
 
-    def _compute_lag(self) -> int:
+    def _compute_lag(self, last: int) -> int:
         highest = self.client.last_highest_indexed_checkpoint
-        cp = self.checkpoints.get(self.network, self.checkpoint_stream_id) or {}
-        last = int(cp.get("checkpoint_sequence") or 0)
         if highest <= 0:
             return 0
         return max(0, highest - last)
+
+    def _should_save_checkpoint(self) -> bool:
+        # Each save is a DB round trip, which capped catch-up at ~25 checkpoints/s.
+        # Save right after any checkpoint that carried events; otherwise throttle, since
+        # replaying a few seconds of empty checkpoints after a restart is harmless.
+        if self._events_since_save or self._last_saved_checkpoint is None:
+            return True
+        return time.monotonic() - self._last_save_monotonic >= _CURSOR_SAVE_INTERVAL_SECS
 
     async def _save_checkpoint(self, checkpoint_sequence: int, transaction_digest: str | None) -> None:
         self.checkpoints.save(
@@ -82,8 +94,11 @@ class GrpcSyncService:
             stream_id=self.checkpoint_stream_id,
             last_transaction_digest=transaction_digest,
         )
+        self._last_saved_checkpoint = checkpoint_sequence
+        self._last_save_monotonic = time.monotonic()
+        self._events_since_save = False
         self.last_event_at = datetime.now(timezone.utc)
-        lag = self._compute_lag()
+        lag = self._compute_lag(checkpoint_sequence)
         await event_bus.publish(
             "sync.checkpoint",
             {
@@ -151,9 +166,11 @@ class GrpcSyncService:
             try:
                 async for event in self.client.stream_events(start_checkpoint=start):
                     if event.event_type == CHECKPOINT_MARKER_EVENT:
-                        await self._save_checkpoint(event.checkpoint_sequence, None)
+                        if self._should_save_checkpoint():
+                            await self._save_checkpoint(event.checkpoint_sequence, None)
                         start = event.checkpoint_sequence
                         continue
+                    self._events_since_save = True
                     await self._handle_event(event)
             except asyncio.CancelledError:
                 raise
