@@ -23,7 +23,12 @@ _started = False
 
 
 def workers_in_api_enabled() -> bool:
-    return os.getenv("POC_RUN_WORKERS_IN_API", "false").strip().lower() in {"1", "true", "yes", "on"}
+    raw = os.getenv("POC_RUN_WORKERS_IN_API")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    # Railway deploys only the API service (it ignores railway.toml [variables]), so
+    # default on there; set POC_RUN_WORKERS_IN_API=false when running workers as separate services.
+    return bool(os.getenv("RAILWAY_SERVICE_ID"))
 
 
 async def _run_sync() -> None:

@@ -14,7 +14,7 @@ restartPolicyMaxRetries = 3
 # services running python scripts/run_grpc_sync.py and python scripts/run_oracle_worker.py.
 
 [variables]
-# Run grpc-sync + oracle-worker threads inside the API process
+# grpc-sync + oracle-worker run inside the API by default on Railway (see app/workers/in_process.py)
 POC_RUN_WORKERS_IN_API = "true"
 POC_SYNC_MODE = "grpc"
 
