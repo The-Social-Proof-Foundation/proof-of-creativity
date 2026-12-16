@@ -738,6 +738,7 @@ class OracleWorker:
         materialize = build_materialize_initial_resolved_policy_move_call(str(resolved_asset_id))
         last_error: Exception | None = None
         for _ in range(5):
+            await asyncio.sleep(1)
             try:
                 self.submitter.submit_move_call(materialize)
                 last_error = None
@@ -746,7 +747,6 @@ class OracleWorker:
                 if "unable to fetch object" not in str(exc):
                     raise
                 last_error = exc
-                await asyncio.sleep(1)
         if last_error:
             raise last_error
         claim_creators = [

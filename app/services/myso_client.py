@@ -473,7 +473,10 @@ class MySocialClient:
         result = response.json()
         if "error" in result:
             error_msg = result.get("error", {})
-            logger.error("Failed to build unsigned transaction", error=json.dumps(error_msg, indent=2))
+            # A shared object created moments ago is briefly unreadable on the fullnode;
+            # callers that hit this retry, so it is not an error on its own.
+            log = logger.debug if "unable to fetch object" in str(error_msg) else logger.error
+            log("Failed to build unsigned transaction", error=json.dumps(error_msg, indent=2))
             raise RuntimeError(str(error_msg))
         return result["result"]
 
