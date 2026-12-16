@@ -1,6 +1,7 @@
 network: testnet
 rpc_url: https://fullnode.testnet.mysocial.io
 grpc_url: https://fullnode.testnet.mysocial.io:443
+graphql_url: https://graphql.testnet.mysocial.network/graphql
 grpc_tls: true
 faucet_url: https://faucet.testnet.mysocial.io
 chain_writes_enabled: true

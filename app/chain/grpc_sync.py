@@ -7,9 +7,10 @@ import os
 import time
 from datetime import datetime, timezone
 
+import requests
 import structlog
 
-from app.chain.chain_types import CHECKPOINT_MARKER_EVENT
+from app.chain.chain_types import CHECKPOINT_MARKER_EVENT, ChainEvent
 from app.chain.event_parser import (
     infer_media_type,
     parse_post_created,
@@ -33,6 +34,7 @@ from app.db.oracle_repository import (
     PendingDerivativeAssetRepository,
     PostEnforcementSnapshotRepository,
 )
+from app.chain.graphql_session import resolve_graphql_url
 from app.network_config import load_network_profile
 from app.services.events import event_bus
 
@@ -151,7 +153,71 @@ class GrpcSyncService:
             )
         return start
 
+    def _fetch_post_created_page(self, after: str | None) -> dict:
+        query = """
+        query PostCreated($type: String!, $after: String) {
+          events(filter: { type: $type }, first: 50, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              sequenceNumber
+              transaction { digest effects { checkpoint { sequenceNumber } } }
+              contents { json }
+            }
+          }
+        }
+        """
+        resp = requests.post(
+            resolve_graphql_url(self.profile),
+            json={
+                "query": query,
+                "variables": {"type": f"{self.stream_id}::post::PostCreatedEvent", "after": after},
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise RuntimeError(str(body["errors"]))
+        return (body.get("data") or {}).get("events") or {}
+
+    async def _backfill_posts_from_graphql(self) -> None:
+        """Replay every PostCreatedEvent the GraphQL indexer has.
+
+        The fullnode prunes old checkpoints, and catch-up skips a pruned checkpoint
+        silently, so posts created before its retention window are never discovered
+        from the chain. Posts already stored are ignored by upsert_discovered.
+        """
+        after: str | None = None
+        seen = 0
+        try:
+            while True:
+                page = await asyncio.to_thread(self._fetch_post_created_page, after)
+                for node in page.get("nodes") or []:
+                    payload = (node.get("contents") or {}).get("json") or {}
+                    tx = node.get("transaction") or {}
+                    checkpoint = ((tx.get("effects") or {}).get("checkpoint") or {}).get("sequenceNumber")
+                    seen += 1
+                    await self._handle_post_created(
+                        ChainEvent(
+                            event_type="PostCreatedEvent",
+                            network=self.network,
+                            checkpoint_sequence=int(checkpoint or 0),
+                            transaction_digest=str(tx.get("digest") or ""),
+                            payload=payload,
+                            event_idx=int(node.get("sequenceNumber") or 0),
+                        )
+                    )
+                info = page.get("pageInfo") or {}
+                if not info.get("hasNextPage"):
+                    break
+                after = info.get("endCursor")
+        except Exception as exc:
+            logger.warning("Post backfill from GraphQL failed", network=self.network, error=str(exc))
+            return
+        logger.info("Post backfill from GraphQL done", network=self.network, events=seen)
+
     async def run_forever(self) -> None:
+        await self._backfill_posts_from_graphql()
         start = await self._resolve_start_checkpoint()
         logger.info(
             "Starting gRPC sync",
