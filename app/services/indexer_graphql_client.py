@@ -61,14 +61,12 @@ def fetch_post_playback_policy(profile: NetworkProfile, post_id: str) -> dict[st
     query PostPlayback($id: ID!) {
       post(id: $id) {
         id
-        playbackPolicy { audioMuted videoRestricted payoutRestricted }
+        playbackPolicy { audioMuted videoRestricted }
         embeddedBindings { bindingId sourceAssetId usageClass stem mediaComponent }
         usageDecisions {
           bindingId
           playbackPermitted
-          payoutPermitted
           policyPlaybackPermitted
-          policyPayoutPermitted
           policyReasonCode
           policyVersionAtDecision
         }
