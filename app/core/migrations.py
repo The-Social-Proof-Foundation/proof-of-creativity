@@ -66,6 +66,9 @@ def check_migration_status():
         # Fix Railway/Heroku format (postgres:// → postgresql://)
         if db_url.startswith("postgres://"):
             db_url = db_url.replace("postgres://", "postgresql://", 1)
+        # Only psycopg2 is installed; SQLAlchemy 2.1 defaults postgresql:// to psycopg (v3).
+        if db_url.startswith("postgresql://"):
+            db_url = db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
         
         engine = create_engine(db_url)
         with engine.connect() as conn:

@@ -54,6 +54,8 @@ from app.services.derivative_graph_submission import (
     PendingAssetInput,
 )
 from app.services.myso_client import init_myso_client
+from app.services.poc_utils import mysocial_readiness_payload
+from app.workers.in_process import workers_in_api_enabled
 from app.discovery.identity import identity_hash_from_x_handle
 from app.services.identity_verification_client import IdentityVerificationClient
 from app.services.poc_identity import resolve_identity_verifier_mode
@@ -150,6 +152,7 @@ async def sync_status(network: str | None = Query(default=None)):
         "highest_indexed_checkpoint": chain_tip,
         "last_event_at": cp.get("updated_at"),
         "mock_mode": profile.grpc_sync.mock_mode,
+        "workers_in_api": workers_in_api_enabled(),
     }
 
 

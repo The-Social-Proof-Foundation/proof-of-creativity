@@ -60,6 +60,9 @@ def get_url():
     # Fix Railway/Heroku DATABASE_URL format (postgres:// → postgresql://)
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql://", 1)
+    # Only psycopg2 is installed; SQLAlchemy 2.1 defaults postgresql:// to psycopg (v3).
+    if url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
     
     return url
 
