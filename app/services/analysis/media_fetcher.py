@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import os
 import uuid
@@ -56,10 +57,55 @@ async def download_media(
         transaction_digest=transaction_digest,
         event_sequence=event_sequence,
     )
+    if _is_hls(source_url):
+        return await _download_hls(source_url, base)
     preferred = ".bin" if source_url != url or extract_asset_id_from_hls(
         url, get_dripdrop_video_client().media_host
     ) else None
     return await _stream_download(source_url, base, preferred_ext=preferred)
+
+
+_HLS_TIMEOUT_SECS = 300
+
+
+def _is_hls(url: str) -> bool:
+    return urlparse(url).path.lower().endswith(".m3u8")
+
+
+async def _download_hls(url: str, base: str) -> tuple[str, str]:
+    """Remux an HLS stream into one MP4.
+
+    Downloading a .m3u8 directly only saves the playlist text, which has no video
+    stream. This path runs when no source lease replaced the playback URL.
+    """
+    dest = os.path.join(base, f"oracle_{uuid.uuid4().hex}.mp4")
+    user_agent = os.getenv("POC_FETCH_USER_AGENT", os.getenv("DISCOVERY_FETCH_USER_AGENT", _DEFAULT_USER_AGENT))
+    max_bytes = int(os.getenv("VIDEO_MAX_SOURCE_BYTES", str(524288000)))
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-user_agent", user_agent,
+        "-i", url,
+        "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
+        "-fs", str(max_bytes),
+        dest,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=_HLS_TIMEOUT_SECS)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        Path(dest).unlink(missing_ok=True)
+        raise RuntimeError(f"HLS download timed out after {_HLS_TIMEOUT_SECS}s: {url}")
+    if proc.returncode != 0 or not Path(dest).exists() or Path(dest).stat().st_size == 0:
+        Path(dest).unlink(missing_ok=True)
+        detail = (stderr or b"").decode("utf-8", "replace").strip()[-500:]
+        if any(code in detail for code in ("404", "429", "503")):
+            raise MediaNotReadyError(url, message=f"HLS not ready ({detail})")
+        raise RuntimeError(f"HLS download failed: {detail or 'ffmpeg exited ' + str(proc.returncode)}")
+    logger.info("Remuxed HLS stream to MP4", url=url, bytes=Path(dest).stat().st_size)
+    return dest, "video/mp4"
 
 
 async def _stream_download(url: str, base: str, preferred_ext: str | None = None) -> tuple[str, str]:
