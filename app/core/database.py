@@ -5,10 +5,17 @@ from typing import List, Any, Dict, Optional, Tuple
 from psycopg2 import extras
 from psycopg2.pool import ThreadedConnectionPool
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 import uuid
 from datetime import datetime, timedelta
 
+if TYPE_CHECKING:
+    from app.services.fingerprint import AudioLandmarks
+
 logger = structlog.get_logger()
+
+# Shared hashes at one time shift worth returning; chance alignments stay in the database.
+MIN_SHARED_LANDMARKS = 4
 
 # Redis cache for performance optimization
 def get_redis_cache():
@@ -300,12 +307,10 @@ def get_embedding_by_media_id(media_id: str) -> Optional[Tuple]:
         logger.error("Failed to get embedding", media_id=media_id, error=str(e))
         raise
 
-# Audio fingerprint management functions
-def insert_fingerprint(
-    fp_hash: str,
+# Audio landmark management functions
+def insert_audio_landmarks(
     media_id: str,
-    offset_seconds: float,
-    fingerprint_data: Optional[bytes] = None,
+    landmarks: "AudioLandmarks",
     *,
     corpus_scope: str = "platform",
     discovery_asset_id: Optional[str] = None,
@@ -314,101 +319,80 @@ def insert_fingerprint(
     embedding_dimension: Optional[int] = None,
     embedding_created_at=None,
 ):
-    """Insert audio fingerprint; fingerprint_data is optional pickled constellation hashes (see fingerprint_audio_with_blob)."""
-    from datetime import datetime, timezone
-    from app.services.fingerprint import normalize_audio_fp_hash
-
-    fp_hash = normalize_audio_fp_hash(fp_hash)
-    blob_octets = len(fingerprint_data) if fingerprint_data else 0
-    created_at = embedding_created_at or datetime.now(timezone.utc)
-    sql = """
-    INSERT INTO audio_fingerprints (
-        id, fp_hash, media_id, offset_seconds, fingerprint_data,
-        corpus_scope, discovery_asset_id, embedding_model, embedding_version,
-        embedding_dimension, embedding_created_at
-    )
-    VALUES (gen_random_uuid(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    """
-    try:
-        with get_db_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    sql,
-                    (
-                        fp_hash,
-                        media_id,
-                        offset_seconds,
-                        fingerprint_data,
-                        corpus_scope,
-                        discovery_asset_id,
-                        embedding_model,
-                        embedding_version,
-                        embedding_dimension,
-                        created_at,
-                    ),
+    """Store what a recording sounds like. Tracks without recognisable sound are never stored."""
+    if not len(landmarks):
+        return
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM audio_landmarks WHERE media_id = %s", (media_id,))
+            cur.execute("DELETE FROM audio_fingerprints WHERE media_id = %s", (media_id,))
+            cur.execute(
+                """
+                INSERT INTO audio_fingerprints (
+                    id, media_id, corpus_scope, discovery_asset_id, embedding_model,
+                    embedding_version, embedding_dimension, embedding_created_at
                 )
-                conn.commit()
+                VALUES (gen_random_uuid(), %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
+                """,
+                (
+                    media_id,
+                    corpus_scope,
+                    discovery_asset_id,
+                    embedding_model,
+                    embedding_version,
+                    embedding_dimension,
+                    embedding_created_at,
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO audio_landmarks (hash, media_id, t)
+                SELECT l.hash, %s, l.t FROM unnest(%s::int[], %s::int[]) AS l(hash, t)
+                """,
+                (media_id, landmarks.hashes.tolist(), landmarks.times.tolist()),
+            )
+        conn.commit()
 
-        logger.debug(
-            "Fingerprint inserted successfully",
-            fp_hash=fp_hash,
-            fp_hash_len=len(fp_hash),
-            media_id=media_id,
-            offset=offset_seconds,
-            fingerprint_data_octets=blob_octets,
-        )
 
-    except Exception as e:
-        logger.error("Failed to insert fingerprint",
-                    fp_hash=fp_hash, media_id=media_id, error=str(e))
-        raise
-
-def search_fingerprint_rows(
-    fp_hash: str,
+def search_shared_landmarks(
+    landmarks: "AudioLandmarks",
     *,
+    exclude_media_id: str,
     corpus_scopes: Optional[List[str]] = None,
-    active_embedding_version: Optional[str] = None,
-) -> List[Tuple[str, float, Optional[bytes]]]:
-    """
-    Corpus candidates for audio similarity: latest row per media_id (handles retries).
-    Includes fingerprint_data for README step 5 (constellation verification).
-    PostgreSQL only — Redis is not authoritative for similarity.
-    """
-    from app.services.fingerprint import normalize_audio_fp_hash
-
-    fp_hash = normalize_audio_fp_hash(fp_hash)
-    sql = """
-    SELECT DISTINCT ON (media_id) media_id, offset_seconds, fingerprint_data
-    FROM audio_fingerprints
-    WHERE fp_hash = %s
-    """
-    params: list = [fp_hash]
-    corpus_clause, corpus_params = _corpus_filter_clause(corpus_scopes, active_embedding_version)
-    sql += corpus_clause
-    params.extend(corpus_params)
-    sql += """
-    ORDER BY media_id, created_at DESC
-    """
-    try:
-        with get_db_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, params)
-                results = cur.fetchall()
-        logger.debug(
-            "Fingerprint candidate rows loaded",
-            fp_hash=fp_hash,
-            candidates=len(results),
-        )
-        return results
-    except Exception as e:
-        logger.error("Failed to search fingerprint rows", fp_hash=fp_hash, error=str(e))
-        raise
-
-
-def search_fingerprint(fp_hash: str) -> List[Tuple]:
-    """Return (media_id, offset_seconds) for callers that do not need blobs."""
-    rows = search_fingerprint_rows(fp_hash)
-    return [(mid, off) for mid, off, _blob in rows]
+) -> List[Tuple[str, int, List[int]]]:
+    """Recordings sharing sound with a track, as (media_id, time shift, query times)."""
+    if not len(landmarks):
+        return []
+    corpus_clause, corpus_params = _corpus_filter_clause(corpus_scopes)
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                WITH shared AS (
+                    SELECT l.media_id, l.t - q.t AS shift, array_agg(q.t) AS times
+                    FROM unnest(%s::int[], %s::int[]) AS q(hash, t)
+                    JOIN audio_landmarks l ON l.hash = q.hash
+                    WHERE l.media_id <> %s
+                    GROUP BY l.media_id, l.t - q.t
+                    HAVING COUNT(*) >= %s
+                )
+                SELECT media_id, shift, times FROM shared
+                WHERE EXISTS (
+                    SELECT 1 FROM audio_fingerprints f
+                    WHERE f.media_id = shared.media_id{corpus_clause}
+                )
+                ORDER BY cardinality(times) DESC
+                LIMIT 5000
+                """,
+                (
+                    landmarks.hashes.tolist(),
+                    landmarks.times.tolist(),
+                    exclude_media_id,
+                    MIN_SHARED_LANDMARKS,
+                    *corpus_params,
+                ),
+            )
+            return [(media_id, int(shift), times) for media_id, shift, times in cur.fetchall()]
 
 # Image perceptual hash management functions
 def insert_image_hashes(

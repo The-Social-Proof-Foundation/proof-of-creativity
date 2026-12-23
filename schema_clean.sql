@@ -56,12 +56,16 @@ SELECT create_hypertable('media_embeddings', 'uploaded_at',
 -- Table 3: Audio Fingerprints
 CREATE TABLE audio_fingerprints (
     id UUID DEFAULT gen_random_uuid(),
-    fp_hash VARCHAR(128) NOT NULL,
-    media_id VARCHAR(36) NOT NULL,
-    offset_seconds FLOAT DEFAULT 0.0,
-    fingerprint_data BYTEA,
+    media_id VARCHAR(100) NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Hashes of nearby spectral peak pairs and when each occurs
+CREATE TABLE audio_landmarks (
+    hash INTEGER NOT NULL,
+    media_id VARCHAR(100) NOT NULL,
+    t INTEGER NOT NULL
 );
 
 -- Create hypertable for fingerprints
@@ -136,9 +140,9 @@ CREATE INDEX idx_media_embeddings_kind ON media_embeddings (kind);
 CREATE INDEX idx_media_embeddings_kind_uploaded ON media_embeddings (kind, uploaded_at DESC);
 
 -- Audio fingerprint indexes
-CREATE INDEX idx_audio_fingerprints_hash ON audio_fingerprints (fp_hash);
 CREATE INDEX idx_audio_fingerprints_media_id ON audio_fingerprints (media_id);
-CREATE INDEX idx_audio_fingerprints_hash_created ON audio_fingerprints (fp_hash, created_at DESC);
+CREATE INDEX idx_audio_landmarks_hash ON audio_landmarks (hash) INCLUDE (media_id, t);
+CREATE INDEX idx_audio_landmarks_media_id ON audio_landmarks (media_id);
 
 -- Media file indexes
 CREATE INDEX idx_media_files_hash ON media_files (file_hash);

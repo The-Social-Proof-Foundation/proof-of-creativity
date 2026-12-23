@@ -95,57 +95,6 @@ def test_canonical_parent_media_id_for_frame_matches():
     assert exp == ["x_frame_2", "x", "plain"]
 
 
-def test_merge_modalities_one_row_per_parent():
-    from app.models.similarity import MediaMatch, MatchType
-    from app.models.media import ConfidenceLevel
-    from app.services.poc_media_ids import merge_embedding_and_fingerprint_matches
-
-    pid = "same-parent"
-    emb = MediaMatch(
-        media_id=pid,
-        similarity_score=0.92,
-        similarity_score_percent=92,
-        match_type=MatchType.EMBEDDING,
-        confidence_level=ConfidenceLevel.HIGH,
-    )
-    fp = MediaMatch(
-        media_id=pid,
-        similarity_score=1.0,
-        similarity_score_percent=100,
-        match_type=MatchType.FINGERPRINT,
-        confidence_level=ConfidenceLevel.HIGH,
-    )
-    merged = merge_embedding_and_fingerprint_matches([emb], [fp])
-    assert len(merged) == 1
-    assert merged[0].match_type == MatchType.FINGERPRINT
-    assert merged[0].similarity_score == 1.0
-
-
-def test_merge_modalities_tie_prefers_fingerprint():
-    from app.models.similarity import MediaMatch, MatchType
-    from app.models.media import ConfidenceLevel
-    from app.services.poc_media_ids import merge_embedding_and_fingerprint_matches
-
-    pid = "p"
-    emb = MediaMatch(
-        media_id=pid,
-        similarity_score=1.0,
-        similarity_score_percent=100,
-        match_type=MatchType.EMBEDDING,
-        confidence_level=ConfidenceLevel.HIGH,
-    )
-    fp = MediaMatch(
-        media_id=pid,
-        similarity_score=1.0,
-        similarity_score_percent=100,
-        match_type=MatchType.FINGERPRINT,
-        confidence_level=ConfidenceLevel.HIGH,
-    )
-    merged = merge_embedding_and_fingerprint_matches([emb], [fp])
-    assert len(merged) == 1
-    assert merged[0].match_type == MatchType.FINGERPRINT
-
-
 def test_dedupe_media_matches_keeps_strongest_per_parent():
     from app.models.similarity import MediaMatch, MatchType
     from app.models.media import ConfidenceLevel

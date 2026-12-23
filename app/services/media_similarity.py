@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextvars import ContextVar
 from typing import List, Optional
@@ -13,17 +14,20 @@ from app.db.discovery_repository import ProvenanceHitRepository
 from app.services import image_hash
 from app.services.embedding import image_embedding
 from app.services.fingerprint import (
-    fingerprint_audio_with_blob,
-    find_verified_fingerprint_hits,
-    unpickle_fingerprint_hashes,
+    AudioLandmarks,
+    SoundMatch,
+    confidence_level,
+    copied_share,
+    fingerprint_audio,
+    match_landmarks,
 )
 from app.core.database import (
+    insert_audio_landmarks,
     insert_embedding,
-    insert_fingerprint,
     insert_image_hashes,
     insert_similarity_match,
     search_embedding_with_timescale_ai,
-    search_fingerprint_rows,
+    search_shared_landmarks,
     search_similar_image_hashes,
 )
 from app.models.media import ConfidenceLevel
@@ -249,54 +253,60 @@ async def detect_image_similarity(file_path: str, media_id: str) -> List[MediaMa
         raise RuntimeError(f"Image similarity detection failed: {e}") from e
 
 
-async def detect_audio_similarity(file_path: str, media_id: str) -> List[MediaMatch]:
-    """Process audio: fp_hash candidates + constellation verification (offset clustering)."""
-    ctx = _active_context()
-    search_kwargs = _corpus_search_kwargs()
-    insert_kwargs = _insert_kwargs(ctx)
-    try:
-        fp_hash, fp_blob = fingerprint_audio_with_blob(file_path)
-        candidate_rows = search_fingerprint_rows(fp_hash, **search_kwargs)
-        query_hashes = unpickle_fingerprint_hashes(fp_blob)
-        verified_hits = find_verified_fingerprint_hits(
-            query_hashes=query_hashes,
-            candidate_rows=candidate_rows,
+def recognise_sounds(landmarks: AudioLandmarks, media_id: str) -> List[SoundMatch]:
+    """Known recordings playing in a track and when, then add the track to the corpus."""
+    shared = search_shared_landmarks(
+        landmarks,
+        exclude_media_id=media_id,
+        corpus_scopes=corpus_search_kwargs()["corpus_scopes"],
+    )
+    matches = match_landmarks(landmarks, shared)
+    insert_audio_landmarks(media_id, landmarks, **insert_kwargs_from_context())
+    for match in matches:
+        insert_similarity_match(
             query_media_id=media_id,
+            match_media_id=match.media_id,
+            match_type="fingerprint",
+            similarity_score=match.similarity,
+            confidence_level=confidence_level(match.similarity).value,
+            match_details=_sound_details(match),
         )
-        insert_fingerprint(fp_hash, media_id, 0.0, fp_blob, **insert_kwargs)
+    return matches
+
+
+def _sound_details(match: SoundMatch) -> dict:
+    return {
+        "start_seconds": match.start,
+        "end_seconds": match.end,
+        "source_start_seconds": match.source_start,
+        "matching_hashes": match.votes,
+    }
+
+
+async def detect_audio_similarity(file_path: str, media_id: str) -> List[MediaMatch]:
+    """Recordings an audio file copies, scored by how much of the file each one covers."""
+    ctx = _active_context()
+    try:
+        landmarks = await asyncio.to_thread(fingerprint_audio, file_path)
+        sounds = recognise_sounds(landmarks, media_id)
         metadata = ctx.provenance_metadata()
         if metadata.get("corpus_scope") == "discovered":
             from app.core.database import insert_provenance_metadata
 
-            insert_provenance_metadata(media_id, "audio", metadata, **insert_kwargs)
+            insert_provenance_metadata(media_id, "audio", metadata, **_insert_kwargs(ctx))
+        by_media: dict[str, List[SoundMatch]] = {}
+        for sound in sounds:
+            by_media.setdefault(sound.media_id, []).append(sound)
         matches: List[MediaMatch] = []
-        for hit in verified_hits:
-            v = hit.verdict
-            details = _enrich_match_details(
-                hit.corpus_media_id,
-                {
-                    "fingerprint_hash": fp_hash,
-                    "offset": v.get("offset"),
-                    "matching_hashes": v.get("matching_hashes"),
-                    "offset_matches": v.get("offset_matches"),
-                    "constellation_verified": True,
-                },
-            )
-            insert_similarity_match(
-                query_media_id=media_id,
-                match_media_id=hit.corpus_media_id,
-                match_type="fingerprint",
-                similarity_score=float(hit.similarity_score),
-                confidence_level=hit.confidence_level.value,
-                match_details=details,
-            )
+        for match_media_id, stretches in by_media.items():
+            score = copied_share(landmarks, stretches)
             matches.append(
                 _media_match_from_hit(
-                    hit.corpus_media_id,
-                    hit.similarity_score,
+                    match_media_id,
+                    score,
                     MatchType.FINGERPRINT,
-                    hit.confidence_level,
-                    details,
+                    confidence_level(score),
+                    _sound_details(stretches[0]),
                 )
             )
         return matches

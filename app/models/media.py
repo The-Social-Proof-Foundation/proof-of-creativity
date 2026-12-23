@@ -62,19 +62,6 @@ class Embedding(EmbeddingBase):
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
-class FingerprintBase(BaseModel):
-    """Base model for audio fingerprints."""
-    fp_hash: str = Field(..., description="Fingerprint hash")
-    media_id: str = Field(..., description="ID of the associated media")
-    offset_seconds: float = Field(default=0.0, description="Time offset in seconds")
-
-class Fingerprint(FingerprintBase):
-    """Complete fingerprint model."""
-    id: Optional[str] = Field(None, description="Unique fingerprint ID")
-    fingerprint_data: Optional[bytes] = Field(None, description="Raw fingerprint data")
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-
 class AttributionRecordBase(BaseModel):
     """Base model for blockchain attribution records."""
     media_id: str = Field(..., description="ID of the associated media")

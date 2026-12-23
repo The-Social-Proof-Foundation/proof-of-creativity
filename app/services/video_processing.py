@@ -7,13 +7,12 @@ from typing import List, Optional, Tuple
 import shutil
 
 from app.services.embedding import batch_image_embeddings
-from app.services.fingerprint import fingerprint_audio_with_blob
+from app.services.fingerprint import AudioLandmarks, fingerprint_audio
 from app.core.utils import cleanup_temp_file, batch_cleanup_temp_files
 
 logger = structlog.get_logger()
 
 DEFAULT_KEYFRAME_RATE = 1  # frames per second
-DEFAULT_AUDIO_SAMPLE_RATE = 8000
 MAX_FRAMES_TO_PROCESS = 300  # Limit for very long videos
 MAX_VIDEO_DURATION = 600  # 10 minutes max
 
@@ -147,66 +146,11 @@ def extract_keyframes(
         raise RuntimeError(f"Keyframe extraction failed: {str(e)}")
 
 
-def extract_audio(
-    video_path: str, 
-    sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE
-) -> Optional[str]:
-    """Extract audio track from video."""
-    try:
-        logger.info("Extracting audio", 
-                   video_path=video_path, sample_rate=sample_rate)
-        
-        # Validate video and check for audio
-        video_info = validate_video_file(video_path)
-        
-        if not video_info.get("has_audio"):
-            logger.warning("Video has no audio track", video_path=video_path)
-            return None
-        
-        # Create temporary file for audio
-        temp_file = tempfile.mktemp(suffix=".wav")
-        
-        # Extract audio using ffmpeg
-        cmd = [
-            "ffmpeg",
-            "-i", video_path,
-            "-map", "a:0",  # First audio stream
-            "-ac", "1",     # Mono audio
-            "-ar", str(sample_rate),  # Sample rate
-            "-acodec", "pcm_s16le",   # PCM 16-bit
-            temp_file,
-            "-y",  # Overwrite output file
-            "-loglevel", "error"
-        ]
-        
-        logger.debug("Running ffmpeg audio extraction", cmd=" ".join(cmd))
-        
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        
-        # Verify audio file was created
-        if not os.path.exists(temp_file) or os.path.getsize(temp_file) == 0:
-            raise RuntimeError("Audio extraction produced empty file")
-        
-        logger.info("Audio extracted successfully", 
-                   video_path=video_path, audio_path=temp_file)
-        
-        return temp_file
-        
-    except subprocess.CalledProcessError as e:
-        logger.error("FFmpeg audio extraction failed", 
-                    video_path=video_path, error=e.stderr)
-        return None  # Audio extraction failure is not fatal
-    except Exception as e:
-        logger.error("Audio extraction failed", 
-                    video_path=video_path, error=str(e))
-        return None  # Audio extraction failure is not fatal
-
-
 def process_video(
     video_path: str, 
     keyframe_rate: int = DEFAULT_KEYFRAME_RATE,
     max_frames: int = MAX_FRAMES_TO_PROCESS
-) -> Tuple[List[List[float]], Optional[str], Optional[bytes]]:
+) -> Tuple[List[List[float]], Optional[AudioLandmarks]]:
     """
     Process video to extract keyframe embeddings and audio fingerprint.
 
@@ -216,10 +160,9 @@ def process_video(
         max_frames: Maximum number of frames to process
 
     Returns:
-        Tuple of (frame_embeddings, audio_fingerprint_hash, fingerprint_data_blob)
+        Tuple of (frame_embeddings, audio landmarks or None without an audio track)
     """
     frame_paths = []
-    audio_path = None
     
     try:
         logger.info("Processing video", 
@@ -252,36 +195,14 @@ def process_video(
             logger.warning("No keyframes extracted", video_path=video_path)
             valid_embeddings = []
         
-        # Extract and fingerprint audio
-        audio_fingerprint_hash = None
-        audio_fingerprint_blob: Optional[bytes] = None
-        if video_info.get("has_audio"):
-            audio_path = extract_audio(video_path)
-            if audio_path:
-                try:
-                    audio_fingerprint_hash, audio_fingerprint_blob = fingerprint_audio_with_blob(
-                        audio_path
-                    )
-                    logger.info(
-                        "Audio fingerprint generated",
-                        fingerprint_hash=audio_fingerprint_hash,
-                        has_blob=audio_fingerprint_blob is not None,
-                    )
-                except Exception as e:
-                    logger.error(
-                        "Audio fingerprinting failed",
-                        audio_path=audio_path,
-                        error=str(e),
-                    )
-                    audio_fingerprint_hash = None
-                    audio_fingerprint_blob = None
+        landmarks = fingerprint_audio(video_path) if video_info.get("has_audio") else None
         
         logger.info("Video processing completed successfully", 
                    video_path=video_path,
                    frame_embeddings_count=len(valid_embeddings),
-                   has_audio_fingerprint=audio_fingerprint_hash is not None)
+                   audio_landmarks=len(landmarks) if landmarks else 0)
         
-        return valid_embeddings, audio_fingerprint_hash, audio_fingerprint_blob
+        return valid_embeddings, landmarks
         
     except Exception as e:
         logger.error("Video processing failed", 
@@ -306,10 +227,6 @@ def process_video(
                         logger.warning("Failed to cleanup frames directory", 
                                      temp_dir=temp_dir, error=str(e))
                 break  # Only need to clean up once
-        
-        # Clean up audio file
-        if audio_path:
-            cleanup_temp_files.append(audio_path)
         
         # Batch cleanup
         if cleanup_temp_files:

@@ -2,7 +2,7 @@
 SQLAlchemy database models - the single source of truth for database schema.
 Similar to Diesel schema in Rust - migrations are auto-generated from these models.
 """
-from sqlalchemy import Column, String, Integer, BigInteger, Float, DateTime, Text, LargeBinary, Index, Boolean
+from sqlalchemy import Column, String, Integer, BigInteger, Float, DateTime, Text, Index, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.sql import func
@@ -66,14 +66,11 @@ class MediaEmbedding(Base):
     )
 
 class AudioFingerprint(Base):
-    """Audio fingerprints for audio similarity detection"""
+    """One provenance row per recording in the audio corpus"""
     __tablename__ = 'audio_fingerprints'
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    fp_hash = Column(String(128), nullable=False)
-    media_id = Column(String(100), nullable=False)  # Increased for video frames
-    offset_seconds = Column(Float, default=0.0)
-    fingerprint_data = Column(LargeBinary)
+    media_id = Column(String(100), nullable=False)
     corpus_scope = Column(String(32), default='platform')
     discovery_asset_id = Column(UUID(as_uuid=True))
     embedding_model = Column(String(128))
@@ -84,9 +81,21 @@ class AudioFingerprint(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     
     __table_args__ = (
-        Index('idx_audio_fingerprints_hash', 'fp_hash'),
-        Index('idx_audio_fingerprints_media_id', 'media_id', 'offset_seconds'),
+        Index('idx_audio_fingerprints_media_id', 'media_id'),
         Index('idx_audio_fingerprints_created_at', 'created_at'),
+    )
+
+class AudioLandmark(Base):
+    """What a recording sounds like: hashes of nearby peak pairs and when each occurs"""
+    __tablename__ = 'audio_landmarks'
+    
+    hash = Column(Integer, primary_key=True)
+    media_id = Column(String(100), primary_key=True)
+    t = Column(Integer, primary_key=True)
+    
+    __table_args__ = (
+        Index('idx_audio_landmarks_hash', 'hash', postgresql_include=['media_id', 't']),
+        Index('idx_audio_landmarks_media_id', 'media_id'),
     )
 
 class ImageHash(Base):

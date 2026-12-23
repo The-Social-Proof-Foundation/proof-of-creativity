@@ -11,7 +11,7 @@ import structlog
 from app.core.database import lookup_mysocial_creator_for_media_ids
 from app.core.utils import cleanup_temp_file, new_media_id
 from app.db.discovery_repository import ProvenanceHitRepository
-from app.db.oracle_repository import ConfigCacheRepository, MediaPostLinkRepository
+from app.db.oracle_repository import MediaPostLinkRepository
 from app.discovery.confidence import passes_off_network_thresholds
 from app.discovery.store import DiscoveryStore
 from app.discovery.tiktok import verified_wallet_for_tiktok_handle
@@ -19,8 +19,9 @@ from app.models.similarity import MediaMatch
 from app.services.analysis.media_fetcher import download_media
 from app.services.analysis.scoring import similarity_float_to_u64_percent
 from app.services.events import event_bus
+from app.services.fingerprint import SoundMatch
 from app.services.media_similarity import detect_audio_similarity, detect_image_similarity
-from app.services.poc_utils import MEDIA_TYPE_AUDIO, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, OFFCHAIN_DEFAULT_POC_CONFIG
+from app.services.poc_utils import MEDIA_TYPE_AUDIO, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO
 from app.services.poc_video import analyze_video_similarity
 
 logger = structlog.get_logger()
@@ -53,6 +54,8 @@ class AnalysisResult:
     needs_review: bool = False
     reasoning: str = ""
     embedded_audio_only_derivative: bool = False
+    # Known recordings heard in a video, and when.
+    sounds: list[SoundMatch] = field(default_factory=list)
     work_confidence: float = 0.0
     creator_confidence: float = 0.0
     discovery_asset_id: str | None = None
@@ -63,20 +66,8 @@ class AnalysisResult:
 class AnalysisService:
     def __init__(self) -> None:
         self.links = MediaPostLinkRepository()
-        self.config_repo = ConfigCacheRepository()
         self.provenance = ProvenanceHitRepository()
         self.discovery = DiscoveryStore()
-
-    def _load_thresholds(self, network: str) -> tuple[int, int, int]:
-        try:
-            cfg = self.config_repo.get(network) or OFFCHAIN_DEFAULT_POC_CONFIG
-        except Exception:
-            cfg = OFFCHAIN_DEFAULT_POC_CONFIG
-        return (
-            int(cfg.get("image_threshold") or 95),
-            int(cfg.get("video_threshold") or 95),
-            int(cfg.get("audio_threshold") or 95),
-        )
 
     async def analyze(
         self,
@@ -120,7 +111,7 @@ class AnalysisService:
                 },
             )
             matches: list[MediaMatch] = []
-            embedded_audio_only = False
+            sounds: list[SoundMatch] = []
             if media_type == MEDIA_TYPE_IMAGE:
                 matches = await detect_image_similarity(path, media_id)
             elif media_type == MEDIA_TYPE_AUDIO:
@@ -130,13 +121,7 @@ class AnalysisService:
                     analyze_video_similarity, path, media_id
                 )
                 matches = video_analysis.matches
-                from app.services.poc_video_types import decide_video_poc_for_chain
-
-                _img_thr, video_thr, audio_thr = self._load_thresholds(network)
-                dec = decide_video_poc_for_chain(
-                    video_analysis, video_thr, audio_thr, None, None
-                )
-                embedded_audio_only = dec.embedded_audio_only_derivative
+                sounds = video_analysis.sounds
             else:
                 matches = await detect_image_similarity(path, media_id)
 
@@ -234,7 +219,7 @@ class AnalysisService:
                 off_network=off_network,
                 needs_review=needs_review,
                 reasoning=reasoning,
-                embedded_audio_only_derivative=embedded_audio_only,
+                sounds=sounds,
                 work_confidence=work_confidence,
                 creator_confidence=creator_confidence,
                 discovery_asset_id=str(discovery_asset_id) if discovery_asset_id else None,

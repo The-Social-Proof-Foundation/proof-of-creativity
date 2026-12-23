@@ -42,7 +42,7 @@ def poc_env(monkeypatch):
     monkeypatch.delenv("MYSO_TOKEN_REGISTRY_ID", raising=False)
 
 
-def _analysis(media_id: str = "corpus-new", matches=None, embedded: bool = False) -> AnalysisResult:
+def _analysis(media_id: str = "corpus-new", matches=None, sounds=None) -> AnalysisResult:
     return AnalysisResult(
         network="localnet",
         post_id="0xpost",
@@ -51,7 +51,7 @@ def _analysis(media_id: str = "corpus-new", matches=None, embedded: bool = False
         media_type=2,
         media_id=media_id,
         matches=matches or [],
-        embedded_audio_only_derivative=embedded,
+        sounds=sounds or [],
     )
 
 

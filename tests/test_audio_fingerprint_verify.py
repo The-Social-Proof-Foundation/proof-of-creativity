@@ -1,122 +1,106 @@
-"""Constellation verification and primary-hash helpers (aligned with README audio §)."""
-
-import hashlib
-import pickle
-import wave
-from pathlib import Path
+"""Recognising known recordings inside a track, and ignoring what nobody can own."""
 
 import numpy as np
 import pytest
 
-from app.services.fingerprint import normalize_audio_fp_hash
 from app.services.fingerprint import (
-    audio_embedded_similarity_flags,
-    find_verified_fingerprint_hits,
-    fingerprint_audio_with_blob,
-    unpickle_fingerprint_hashes,
-    verify_constellation_against_blob,
+    SAMPLE_RATE,
+    copied_share,
+    landmarks_from_samples,
+    match_landmarks,
 )
 
 
-def _write_mono_wav(path: Path, samples: np.ndarray, sr: int) -> None:
-    samples = np.clip(samples.astype(np.float64), -1.0, 1.0)
-    pcm = (samples * 32767.0).astype(np.int16)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm.tobytes())
+def tune(seed: int, seconds: float) -> np.ndarray:
+    """A melody with overtones and changing notes, different for every seed."""
+    rng = np.random.default_rng(seed)
+    out = []
+    while sum(map(len, out)) < seconds * SAMPLE_RATE:
+        t = np.arange(int(rng.uniform(0.12, 0.35) * SAMPLE_RATE)) / SAMPLE_RATE
+        note = sum(
+            np.sin(2 * np.pi * rng.uniform(180, 1200) * k * t) / k for _ in range(2) for k in (1, 2, 3)
+        )
+        out.append(note * np.exp(-3 * t))
+    samples = np.concatenate(out)[: int(seconds * SAMPLE_RATE)]
+    return (0.3 * samples / np.abs(samples).max()).astype(np.float32)
 
 
-def _synthetic_constellation(n: int = 80) -> list:
-    """Deterministic constellation tuples matching fingerprint.generate_hash_pairs shape."""
-    rows = []
-    for i in range(n):
-        key = hashlib.sha1(f"p{i}|q{i}|{i % 40}".encode()).hexdigest()
-        rows.append((key, i * 3, i % 12, (i + 7) % 12, 5 + (i % 20)))
-    return rows
+def silence(seconds: float) -> np.ndarray:
+    return np.zeros(int(seconds * SAMPLE_RATE), dtype=np.float32)
 
 
-def test_primary_fp_hash_is_sha1_hex_length(tmp_path):
-    sr = 8000
-    tone = np.sin(2 * np.pi * 440 * np.linspace(0, 1, sr))
-    path = tmp_path / "tone.wav"
-    _write_mono_wav(path, tone, sr)
-    fp_hash, _blob = fingerprint_audio_with_blob(str(path))
-    assert isinstance(fp_hash, str) and len(fp_hash) == 40
+def noise(seconds: float, level: float = 0.1, seed: int = 0) -> np.ndarray:
+    return (level * np.random.default_rng(seed).standard_normal(int(seconds * SAMPLE_RATE))).astype(np.float32)
 
 
-def test_constellation_verify_identical_track():
-    data = _synthetic_constellation()
-    blob = pickle.dumps(data)
-    qh = unpickle_fingerprint_hashes(blob)
-    verdict = verify_constellation_against_blob(qh, blob)
-    assert verdict.get("match") is True
-    assert verdict.get("confidence", 0) > 0
+def hum(seconds: float) -> np.ndarray:
+    t = np.arange(int(seconds * SAMPLE_RATE)) / SAMPLE_RATE
+    tones = 0.05 * np.sin(2 * np.pi * 120 * t) + 0.03 * np.sin(2 * np.pi * 240 * t)
+    return (tones + noise(seconds, 0.003)).astype(np.float32)
 
 
-def test_missing_constellation_data_returns_reason():
-    data = _synthetic_constellation(10)
-    qh = unpickle_fingerprint_hashes(pickle.dumps(data))
-    verdict = verify_constellation_against_blob(qh, None)
-    assert verdict.get("match") is False
-    assert verdict.get("reason") == "missing_constellation_data"
+def shared(query, corpus: dict):
+    """What the database returns: query times grouped by recording and time shift."""
+    groups: dict = {}
+    for media_id, landmarks in corpus.items():
+        index: dict = {}
+        for h, t in zip(landmarks.hashes.tolist(), landmarks.times.tolist()):
+            index.setdefault(h, []).append(t)
+        for h, t in zip(query.hashes.tolist(), query.times.tolist()):
+            for corpus_t in index.get(h, ()):
+                groups.setdefault((media_id, corpus_t - t), []).append(t)
+    return [(media_id, shift, times) for (media_id, shift), times in groups.items()]
 
 
-def test_find_verified_skips_self():
-    data = _synthetic_constellation()
-    blob = pickle.dumps(data)
-    qh = unpickle_fingerprint_hashes(blob)
-    hits = find_verified_fingerprint_hits(
-        query_hashes=qh,
-        candidate_rows=[("upload-a", 0.0, blob)],
-        query_media_id="upload-a",
-    )
-    assert hits == []
+def recognise(samples, corpus):
+    query = landmarks_from_samples(samples)
+    return query, match_landmarks(query, shared(query, corpus))
 
 
-def test_find_verified_accepts_other_media():
-    data = _synthetic_constellation()
-    blob = pickle.dumps(data)
-    qh = unpickle_fingerprint_hashes(blob)
-    hits = find_verified_fingerprint_hits(
-        query_hashes=qh,
-        candidate_rows=[("corpus-other", 0.0, blob)],
-        query_media_id="upload-a",
-    )
-    assert len(hits) == 1
-    assert hits[0].corpus_media_id == "corpus-other"
+@pytest.mark.parametrize(
+    "samples",
+    [silence(8), noise(8), noise(8, 0.01), np.cumsum(noise(8, 0.001)).astype(np.float32), hum(10), silence(0)],
+    ids=["silence", "loud noise", "quiet noise", "rumble", "hum", "no audio"],
+)
+def test_silence_noise_and_hum_leave_nothing_to_own(samples):
+    landmarks = landmarks_from_samples(samples)
+    assert len(landmarks) == 0
+    assert landmarks.sounds == ()
 
 
-def test_audio_embedded_similarity_flags_empty():
-    ok, sim = audio_embedded_similarity_flags([])
-    assert ok is False and sim == 0.0
+def test_song_starting_late_and_from_its_middle_is_recognised():
+    song = tune(1, 90)
+    clip = np.concatenate([silence(3.3), song[65 * SAMPLE_RATE + 77 : 80 * SAMPLE_RATE]])
+    query, matches = recognise(clip, {"song": landmarks_from_samples(song), "other": landmarks_from_samples(tune(2, 60))})
+    assert [m.media_id for m in matches] == ["song"]
+    assert matches[0].start == pytest.approx(3.3, abs=0.6)
+    assert matches[0].source_start == pytest.approx(65, abs=0.6)
+    assert matches[0].similarity >= 0.95
+    assert query.sounds[0][0] == pytest.approx(3.3, abs=0.4)
 
 
-def test_audio_embedded_similarity_flags_with_hit():
-    data = _synthetic_constellation()
-    blob = pickle.dumps(data)
-    qh = unpickle_fingerprint_hashes(blob)
-    hits = find_verified_fingerprint_hits(
-        query_hashes=qh,
-        candidate_rows=[("other", 0.0, blob)],
-        query_media_id="me",
-    )
-    ok, sim = audio_embedded_similarity_flags(hits)
-    assert ok is True
-    assert sim > 0
+def test_two_songs_in_one_video_are_both_found_at_their_own_times():
+    one, two = tune(3, 40), tune(4, 40)
+    video = np.concatenate([one[: 8 * SAMPLE_RATE], noise(4), two[10 * SAMPLE_RATE : 20 * SAMPLE_RATE]])
+    _, matches = recognise(video, {"one": landmarks_from_samples(one), "two": landmarks_from_samples(two)})
+    found = {m.media_id: m for m in matches}
+    assert set(found) == {"one", "two"}
+    assert found["one"].end < 8.5
+    assert found["two"].start == pytest.approx(12, abs=0.7)
 
 
-def test_normalize_audio_fp_hash_accepts_uppercase_sha1():
-    digest = hashlib.sha1(b"x").hexdigest()
-    assert normalize_audio_fp_hash(digest.upper()) == digest
+def test_different_recordings_never_match():
+    corpus = {str(seed): landmarks_from_samples(tune(seed, 30)) for seed in range(10, 22)}
+    for seed in range(30, 36):
+        assert recognise(tune(seed, 30), corpus)[1] == []
 
 
-def test_normalize_audio_fp_hash_rejects_short_string():
-    with pytest.raises(ValueError, match="40 hex"):
-        normalize_audio_fp_hash("80055d942e")
-
-
-def test_normalize_audio_fp_hash_rejects_non_hex():
-    with pytest.raises(ValueError, match="hexadecimal"):
-        normalize_audio_fp_hash("g" * 40)
+def test_copied_share_separates_a_copy_from_a_borrowed_sample():
+    song = tune(5, 40)
+    corpus = {"song": landmarks_from_samples(song)}
+    copy_query, copy_matches = recognise(song[100:], corpus)
+    assert copied_share(copy_query, copy_matches) >= 0.95
+    mixed = np.concatenate([tune(6, 30), song[: 6 * SAMPLE_RATE]])
+    mixed_query, mixed_matches = recognise(mixed, corpus)
+    assert mixed_matches
+    assert copied_share(mixed_query, mixed_matches) < 0.3

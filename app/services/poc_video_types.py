@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 from app.models.similarity import MediaMatch
+from app.services.fingerprint import SoundMatch
 from app.services.poc_utils import similarity_float_to_u64_percent
 
 
@@ -19,6 +20,7 @@ class VideoSimilarityAnalysis:
     audio_fingerprint_match: bool = False
     embedded_audio_similarity: float = 0.0
     best_audio_match_media_id: Optional[str] = None
+    sounds: List[SoundMatch] = field(default_factory=list)
 
 
 @dataclass

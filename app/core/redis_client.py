@@ -49,54 +49,6 @@ class RedisCache:
             logger.error("Redis initialization failed", error=str(e))
             logger.warning("Continuing without Redis cache")
     
-    # === Audio Fingerprint Redis helpers (informational cache only; similarity uses PostgreSQL blobs) ===
-
-    def cache_fingerprint(self, fp_hash: str, media_id: str, offset: float = 0.0, ttl: int = 86400):
-        """Legacy SET helper — oracle similarity does not read this for authoritative matching."""
-        if not self.enabled:
-            return False
-        
-        try:
-            # Use Redis Set to store all media_ids for a fingerprint hash
-            key = f"fp:{fp_hash}"
-            value = json.dumps({"media_id": media_id, "offset": offset})
-            
-            # Add to set (allows multiple matches per fingerprint)
-            self.client.sadd(key, value)
-            self.client.expire(key, ttl)
-            
-            logger.debug("Fingerprint cached", fp_hash=fp_hash, media_id=media_id)
-            return True
-            
-        except Exception as e:
-            logger.warning("Failed to cache fingerprint", error=str(e))
-            return False
-    
-    def get_fingerprint_matches(self, fp_hash: str) -> List[tuple]:
-        """Legacy read — prefer PostgreSQL search_fingerprint_rows for similarity candidates."""
-        if not self.enabled:
-            return None
-        
-        try:
-            key = f"fp:{fp_hash}"
-            cached_data = self.client.smembers(key)
-            
-            if not cached_data:
-                return None
-            
-            # Parse JSON values back to tuples
-            matches = []
-            for item in cached_data:
-                data = json.loads(item)
-                matches.append((data["media_id"], data["offset"]))
-            
-            logger.debug("Fingerprint cache hit", fp_hash=fp_hash, matches=len(matches))
-            return matches
-            
-        except Exception as e:
-            logger.warning("Failed to get cached fingerprint", error=str(e))
-            return None
-    
     # === File Hash Deduplication ===
     
     def cache_file_hash(self, file_hash: str, media_id: str, ttl: int = 2592000):

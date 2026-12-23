@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
-from app.models.similarity import MatchType, MediaMatch
+from app.models.similarity import MediaMatch
 
 # Embeddings for video frames use "{parent}_frame_{idx}" (see poc_video.py).
 _FRAME_SUFFIX = re.compile(r"_frame_\d+$")
@@ -71,30 +71,3 @@ def dedupe_media_matches_by_canonical_parent(matches: List[MediaMatch]) -> List[
         if prev is None or m.similarity_score > prev.similarity_score:
             by_parent[key] = m
     return list(by_parent.values())
-
-
-def merge_embedding_and_fingerprint_matches(
-    embedding_matches: List[MediaMatch],
-    fingerprint_matches: List[MediaMatch],
-) -> List[MediaMatch]:
-    """
-    One match per corpus parent across modalities (same source hitting both CLIP and audio
-    fingerprint should not double matches_found).
-    """
-    def _is_fp(x: MediaMatch) -> bool:
-        return x.match_type == MatchType.FINGERPRINT or x.match_type == "fingerprint"
-
-    best: Dict[str, MediaMatch] = {}
-    for m in embedding_matches + fingerprint_matches:
-        mid = m.media_id
-        if not mid:
-            continue
-        prev = best.get(mid)
-        if prev is None:
-            best[mid] = m
-            continue
-        if m.similarity_score > prev.similarity_score:
-            best[mid] = m
-        elif m.similarity_score == prev.similarity_score and _is_fp(m) and not _is_fp(prev):
-            best[mid] = m
-    return list(best.values())

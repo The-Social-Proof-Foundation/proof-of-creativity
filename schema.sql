@@ -27,13 +27,17 @@ SELECT create_hypertable('media_embeddings', 'uploaded_at',
 -- Table for storing audio fingerprints with time-series support
 CREATE TABLE IF NOT EXISTS audio_fingerprints (
     id UUID DEFAULT gen_random_uuid(),
-    fp_hash VARCHAR(128) NOT NULL, -- SHA-256 hash of fingerprint
-    media_id VARCHAR(36) NOT NULL,
-    offset_seconds FLOAT DEFAULT 0.0, -- Time offset in the audio file
-    fingerprint_data BYTEA, -- Raw fingerprint data for detailed matching
+    media_id VARCHAR(100) NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (id, created_at) -- Composite primary key for hypertable
+);
+
+-- Hashes of nearby spectral peak pairs and when each occurs
+CREATE TABLE IF NOT EXISTS audio_landmarks (
+    hash INTEGER NOT NULL,
+    media_id VARCHAR(100) NOT NULL,
+    t INTEGER NOT NULL
 );
 
 -- Convert fingerprints to hypertable
@@ -129,15 +133,14 @@ CREATE INDEX IF NOT EXISTS idx_media_embeddings_kind_time_vector
 ON media_embeddings (kind, uploaded_at DESC, embedding);
 
 -- Audio fingerprint optimization
-CREATE INDEX IF NOT EXISTS idx_audio_fingerprints_hash 
-ON audio_fingerprints (fp_hash);
+CREATE INDEX IF NOT EXISTS idx_audio_fingerprints_media_id 
+ON audio_fingerprints (media_id);
 
-CREATE INDEX IF NOT EXISTS idx_audio_fingerprints_media_offset 
-ON audio_fingerprints (media_id, offset_seconds);
+CREATE INDEX IF NOT EXISTS idx_audio_landmarks_hash 
+ON audio_landmarks (hash) INCLUDE (media_id, t);
 
--- Hash-based deduplication index
-CREATE INDEX IF NOT EXISTS idx_audio_fingerprints_hash_created 
-ON audio_fingerprints (fp_hash, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audio_landmarks_media_id 
+ON audio_landmarks (media_id);
 
 -- Media file optimization
 CREATE INDEX IF NOT EXISTS idx_media_files_hash 
@@ -215,8 +218,7 @@ COMMENT ON TABLE similarity_matches IS 'Timescale hypertable recording similarit
 COMMENT ON TABLE attribution_records IS 'Timescale hypertable for blockchain attribution with time-series support';
 
 COMMENT ON COLUMN media_embeddings.embedding IS 'CLIP ViT-B/32 512-dimensional embedding vector with HNSW index';
-COMMENT ON COLUMN audio_fingerprints.fp_hash IS 'SHA-1 hex digest (40 chars): composite lookup key from constellation hashing';
-COMMENT ON COLUMN audio_fingerprints.fingerprint_data IS 'Pickled constellation tuples (BYTEA); leading hex bytes are pickle framing, not a short fingerprint ID';
+COMMENT ON TABLE audio_landmarks IS 'What each recording sounds like: peak pair hashes and the frame each occurs at';
 COMMENT ON COLUMN media_files.file_hash IS 'SHA-256 hash of original file content for deduplication';
 COMMENT ON COLUMN similarity_matches.similarity_score IS 'Cosine similarity score between 0.0 and 1.0';
 

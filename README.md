@@ -266,42 +266,15 @@ LIMIT 10;
 
 ### Audio Fingerprinting Algorithm
 
-Implements Shazam-style spectral peak pair hashing:
+[`app/services/fingerprint.py`](app/services/fingerprint.py) turns a track into landmarks: hashes of nearby spectral peak pairs, each with its time. The same recording shares hashes at one constant time shift, so a video can match several songs at different times, and a clip can start anywhere in a song.
 
-1. **Spectrogram Generation** - Mel-scaled frequency analysis
-2. **Peak Detection** - Local maxima identification
-3. **Constellation Mapping** - Time-frequency peak coordinates
-4. **Hash Generation** - Frequency pair + time delta hashing
-5. **Matching** - Time offset clustering for robustness
+1. **Listen** - Frames that are silent, noise, or a steady hum are dropped. A track with nothing else is never stored.
+2. **Hash** - Peak pairs from the remaining sound are saved in `audio_landmarks`, with one provenance row in `audio_fingerprints`.
+3. **Search** - `search_shared_landmarks` finds recordings sharing hashes, grouped by time shift.
+4. **Match** - `match_landmarks` keeps stretches with enough agreement and reports when each one starts and ends.
+5. **Credit** - [`app/services/sound_credit.py`](app/services/sound_credit.py) picks one owner per stretch from those fingerprint matches alone; what the poster declares has no say. A registered song wins, then the earliest video with that sound, and the earliest registration wins between copies. Each is attached to the post as its own media asset. Unregistered songs are never registered to the poster. A song earns the share in its license whenever it is heard, declared or not. A declared song that is not heard earns nothing and is recorded as not detected (`media_component` 4).
 
-**Pipeline:** Steps **1–4** run together in one analysis pass per audio file (`AudioFingerprinter.fingerprint_audio`). Step **5** is separate: it runs at similarity time when `match_fingerprints` compares the query constellation to unpickled `fingerprint_data` from corpus candidates (`verify_constellation_against_blob` → `find_verified_fingerprint_hits`). **Mel fallback:** If `fingerprint_audio_with_blob` catches an error from that primary pipeline, it stores a coarse mel-hash and an **empty** constellation pickle—steps **2–4** are skipped and step **5** verification cannot run for that artifact until a full fingerprint succeeds.
-
-**Query-time behavior:** Steps **1–4** run on every uploaded or embedded audio track. The oracle stores a composite lookup key (`fp_hash`) plus pickled constellation tuples in `audio_fingerprints.fingerprint_data`. Similarity search loads **candidates** that share that `fp_hash`, then applies **step 5** (`match_fingerprints`): agreeing sub-hashes vote on a time offset, and a corpus hit is recorded only after this verification. Reported fingerprint similarity comes from verified confidence (not from “same fp_hash” alone). PostgreSQL holds authoritative rows and blobs; any Redis fingerprint keys are non-authoritative legacy cache.
-
-| Step | Responsibility |
-|------|----------------|
-| 1–4 (ingest + query audio) | [`app/services/fingerprint.py`](app/services/fingerprint.py) (`AudioFingerprinter`, `fingerprint_audio_with_blob`) |
-| Candidate rows | [`app/core/database.py`](app/core/database.py) `search_fingerprint_rows` |
-| Step 5 verify | [`app/services/fingerprint.py`](app/services/fingerprint.py) (`verify_constellation_against_blob`, `find_verified_fingerprint_hits`, …) |
-
-#### Inspecting `audio_fingerprints` in PostgreSQL
-
-- **`fp_hash`** — Exactly **40 hexadecimal characters** (SHA-1 digest). This is the stable lookup key you compare across rows or logs.
-- **`fingerprint_data`** — **`BYTEA`**: Python **pickle** of constellation tuples. Tools that show BYTEA as hex often display only the first bytes — strings like **`80055D942E`** are typically **pickle protocol framing**, not a second “fingerprint ID”. Ignore short hex previews here; rely on **`fp_hash`** or decode blobs only via [`unpickle_fingerprint_hashes`](app/services/fingerprint.py) in application code.
-
-Sanity check on a row:
-
-```sql
-SELECT fp_hash,
-       length(fp_hash) AS fp_hash_len,
-       octet_length(fingerprint_data) AS blob_octets,
-       encode(substring(fingerprint_data from 1 for 8), 'hex') AS blob_prefix_hex
-FROM audio_fingerprints
-ORDER BY created_at DESC
-LIMIT 5;
-```
-
-Expect **`fp_hash_len = 40`**. **`blob_prefix_hex`** starting with `8005` / `8004` is normal for pickle; it is not meant to equal `fp_hash`.
+Media registered before `audio_landmarks` existed needs one run of `python scripts/rebuild_audio_landmarks.py`.
 
 ### Multi-Modal Processing Pipeline
 
@@ -313,8 +286,8 @@ graph TD
     B -->|Video| E[Frame + Audio Extract]
     
     C --> F[Vector Search]
-    D --> G[Candidate lookup by fp_hash]
-    G --> V[Constellation verify + offset clustering]
+    D --> G[Shared landmark lookup]
+    G --> V[Match each stretch by time shift]
     V --> I[Similarity Matches]
     E --> H[Batch Process]
     

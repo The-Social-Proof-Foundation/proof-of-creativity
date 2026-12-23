@@ -54,6 +54,12 @@ from app.services.media_asset_submission import (
     usage_permitted,
     verified_visual_registration_rights,
 )
+from app.services.sound_credit import (
+    credit_sounds,
+    live_usage_grants,
+    registered_songs,
+    soundtrack_license_bps,
+)
 from app.services.source_access import fetch_audio_source
 from app.services.standalone_audio_resolution import (
     fetch_and_analyze_standalone_audio,
@@ -67,6 +73,7 @@ from app.services.derivative_graph_submission import (
 )
 from app.services.post_enforcement_submission import (
     MEDIA_COMPONENT_AUDIO,
+    MEDIA_COMPONENT_AUDIO_NOT_DETECTED,
     MEDIA_COMPONENT_IMAGE,
     MEDIA_COMPONENT_VIDEO,
     EmbeddedAssetBinding,
@@ -108,6 +115,8 @@ from app.services.indexer_graphql_client import (
 )
 from app.services.poc_utils import (
     DERIVATIVE_TARGET_WALLET,
+    MEDIA_TYPE_AUDIO,
+    MEDIA_TYPE_VIDEO,
     similarity_float_to_u64_percent,
     truncate_evidence_urls,
     truncate_reasoning,
@@ -125,6 +134,9 @@ POC_POST_REFRESH_AFTER_RIGHTS = os.getenv(
     "POC_POST_REFRESH_AFTER_RIGHTS_IMPLEMENT", "true"
 ).lower() in ("1", "true", "yes")
 
+
+# post::MAX_MEDIA_URLS also caps how many media assets one post can list.
+MAX_POST_ASSETS = 10
 
 # proof_of_creativity::EDisputeInProgress — composition is frozen while a staked dispute votes.
 _DISPUTE_IN_PROGRESS_ABORT = re.compile(
@@ -183,6 +195,10 @@ def _first_address(values) -> str | None:
         if v:
             return str(v)
     return None
+
+
+def _sections_text(sections: list) -> str:
+    return ", ".join(f"{start:.1f}-{end:.1f}s" for start, end in sections)
 
 
 def _is_media_not_ready(exc: BaseException) -> bool:
@@ -648,12 +664,12 @@ class OracleWorker:
         originality = ORIGINALITY_DERIVATIVE if link_existing else ORIGINALITY_ORIGINAL
         lineage = link_existing if link_existing else None
         corpus_media_id: str | None = None
-        embedded_audio_only = False
+        listened: dict = {}
 
         if not link_existing:
             # Near-duplicates (re-encode, crop, screen recording) become derivatives of the
             # earliest registered match; the original's owner can dispute afterwards.
-            similar_parent, corpus_media_id, embedded_audio_only = await self._match_registered_asset(
+            similar_parent, corpus_media_id, listened = await self._match_registered_asset(
                 media_type=media_type,
                 submitter=submitter,
                 payload=payload,
@@ -786,7 +802,7 @@ class OracleWorker:
                 "resolve_tx_digest": tx_digest,
                 "request_id": request_id,
                 "corpus_media_id": corpus_media_id,
-                "metadata": {"embedded_audio_only": embedded_audio_only} if lineage else {},
+                "metadata": listened,
             },
         )
         await event_bus.publish(
@@ -831,25 +847,26 @@ class OracleWorker:
         media_type: int,
         submitter: str,
         payload: dict,
-    ) -> tuple[str | None, str | None, bool]:
-        """Similarity search at registration → (lineage parent asset, corpus media_id, embedded-audio-only).
+    ) -> tuple[str | None, str | None, list[dict]]:
+        """Similarity search at registration → (lineage parent asset, corpus media_id, what was heard).
 
         A match only counts when it maps to a registered MediaAsset (off-network corpus can't
         be a lineage parent) and scores at or above the on-chain threshold for its media type.
-        Assets on a quote repost's parent post win, then the earliest registered.
+        Assets on a quote repost's parent post win, then the earliest registered. A song's parent is
+        always another song: a video that used it first doesn't own it.
         """
         precomputed = payload.get("_registration_similarity")
         if isinstance(precomputed, dict):
             corpus_media_id = precomputed.get("media_id")
             candidates = [(str(m), int(score)) for m, score in precomputed.get("matches") or []]
-            embedded = False
+            heard = []
         else:
             media_url = str(payload.get("url") or "")
             if not media_url:
                 urls = payload.get("media_urls") or []
                 media_url = str(urls[0]) if urls else ""
             if not media_url:
-                return None, None, False
+                return None, None, []
             result = await self.analysis.analyze(
                 self.network,
                 str(payload.get("post_id") or ""),
@@ -863,10 +880,10 @@ class OracleWorker:
             candidates = [
                 (m.media_id, similarity_float_to_u64_percent(m.similarity_score)) for m in result.matches
             ]
-            embedded = bool(result.embedded_audio_only_derivative)
+            heard = result.sounds
 
         image_thr, video_thr, audio_thr = self._poc_thresholds()
-        if media_type == 3 or embedded:
+        if media_type == MEDIA_TYPE_AUDIO:
             threshold = audio_thr
         elif media_type == 2:
             threshold = video_thr
@@ -887,12 +904,30 @@ class OracleWorker:
             row = self.media_assets.find_by_corpus_media_id(self.network, media_id)
             if not row:
                 continue
+            if media_type == MEDIA_TYPE_AUDIO and int(row.get("media_type") or 0) != MEDIA_TYPE_AUDIO:
+                continue
             asset_id = str(row["asset_id"])
             key = (0 if asset_id in parent_assets else 1, str(row.get("registered_at") or ""))
             if best_key is None or key < best_key:
                 best_key = key
                 best_asset = asset_id
-        return best_asset, (str(corpus_media_id) if corpus_media_id else None), embedded and bool(best_asset)
+        def find_asset(media_id: str) -> dict | None:
+            return self.media_assets.find_by_corpus_media_id(self.network, media_id)
+
+        sounds = credit_sounds(
+            heard,
+            find_asset=find_asset,
+            threshold=audio_thr,
+            submitter=submitter,
+            excluded_ids=[best_asset] if best_asset else [],
+        )
+        # `heard_songs` is present only when a video was listened to.
+        listened = (
+            {"sounds": sounds, "heard_songs": registered_songs(heard, find_asset=find_asset)}
+            if media_type == MEDIA_TYPE_VIDEO
+            else {}
+        )
+        return best_asset, (str(corpus_media_id) if corpus_media_id else None), listened
 
     async def _process_resolve_media_asset(self, job: dict) -> None:
         payload = job.get("payload") or {}
@@ -1467,7 +1502,10 @@ class OracleWorker:
             "beneficiaries": list(pick("beneficiaries", []) or []),
             "rights_json": row.get("rights_json") or {},
             "license_compensation_bps": license_bps,
-            "embedded_audio_only": bool(metadata.get("embedded_audio_only")),
+            "usage_grants": live_usage_grants(chain, row),
+            "usage_paused": bool(chain.get("future_usage_paused")),
+            "sounds": list(metadata.get("sounds") or []),
+            "heard_songs": metadata.get("heard_songs"),
         }
 
     async def _compose_post(
@@ -1483,9 +1521,28 @@ class OracleWorker:
 
         onchain_ids = self._post_media_asset_ids(post_id, payload)
         attach = [a for a in attach_ids if a not in onchain_ids]
-        media_asset_ids = onchain_ids + attach
-        if not media_asset_ids:
+        if not onchain_ids and not attach:
             raise ValueError("analyze_composition requires media_asset_ids")
+        states = {a: self._load_composition_asset(a) for a in onchain_ids + attach}
+        own_clips = {
+            str(a)
+            for ids in (attach_ids, payload.get("existing_media_asset_ids"), payload.get("media_asset_ids"))
+            for a in ids or []
+        }
+        # What each of the post's own videos was heard to play; None for one never listened to.
+        listened = [
+            s["heard_songs"] for a, s in states.items() if a in own_clips and s["media_type"] == MEDIA_TYPE_VIDEO
+        ]
+        fully_listened = bool(listened) and unresolved_count == 0 and None not in listened
+        heard_sections: dict[str, list] = {}
+        for state in states.values():
+            for sound in state["sounds"]:
+                heard_sections.setdefault(str(sound["asset_id"]), []).extend(sound["sections"])
+        for asset_id in heard_sections:
+            if asset_id not in states and len(states) < MAX_POST_ASSETS:
+                states[asset_id] = self._load_composition_asset(asset_id)
+                attach.append(asset_id)
+        media_asset_ids = list(states)
 
         await event_bus.publish(
             "post.analysis.started",
@@ -1502,12 +1559,14 @@ class OracleWorker:
         manifest_entries: list[AssetVersionInput] = []
         usage_classes: dict[str, int] = {}
         media_types: dict[str, int] = {}
+        evidence_by_asset: dict[str, dict] = {}
+        not_detected: set[str] = set()
         contains_derivatives = False
         reasoning_parts: list[str] = []
         evidence: list[str] = []
 
         for idx, asset_id in enumerate(media_asset_ids):
-            state = self._load_composition_asset(asset_id)
+            state = states[asset_id]
             media_type = state["media_type"]
             role_value = media_asset_roles.get(asset_id) if isinstance(media_asset_roles, dict) else None
             role = (
@@ -1520,18 +1579,44 @@ class OracleWorker:
                 if role == "soundtrack" or media_type == 3
                 else USAGE_SOCIAL_POST
             )
-            if usage_class == USAGE_MUSIC_SOUNDTRACK and not audio_edit_recipe:
-                raise ValueError("soundtrack asset requires canonical audio_edit_recipe evidence")
-            if state["rights_json"] and not usage_permitted(state["rights_json"], usage_class):
-                raise ValueError(f"asset {asset_id} does not permit usage class {usage_class}")
-            if state["originality_status"] == ORIGINALITY_DERIVATIVE:
-                contains_derivatives = True
+            # A video the post itself shows stays a clip even when another clip shares its sound.
+            heard = (
+                asset_id in heard_sections
+                and role != "soundtrack"
+                and (media_type == MEDIA_TYPE_AUDIO or asset_id not in own_clips)
+            )
+            if heard:
+                # Found by listening, not declared: always credited, and the contract mutes it when
+                # its owner doesn't allow the use.
+                evidence_by_asset[asset_id] = {"source": "detected", "sections": heard_sections[asset_id]}
+                reasoning_parts.append(f"sound from asset {asset_id} at {_sections_text(heard_sections[asset_id])}")
+            else:
+                if usage_class == USAGE_MUSIC_SOUNDTRACK and not audio_edit_recipe:
+                    raise ValueError("soundtrack asset requires canonical audio_edit_recipe evidence")
+                if state["rights_json"] and not usage_permitted(state["rights_json"], usage_class):
+                    raise ValueError(f"asset {asset_id} does not permit usage class {usage_class}")
+                if usage_class == USAGE_MUSIC_SOUNDTRACK:
+                    evidence_by_asset[asset_id] = audio_edit_recipe
+                    if fully_listened and not any(asset_id in songs for songs in listened):
+                        not_detected.add(asset_id)
+                        reasoning_parts.append(f"declared song {asset_id} not detected")
+                if state["originality_status"] == ORIGINALITY_DERIVATIVE:
+                    contains_derivatives = True
 
             # Similarity was decided once, at registration; the redirect follows the asset's
-            # lineage. Soundtracks are licensed through embedded bindings, not the manifest.
+            # lineage. A song earns its license share only when it was heard, declared or not.
             beneficiary = None
             share_bps = 0
-            if usage_class != USAGE_MUSIC_SOUNDTRACK:
+            if heard or (usage_class == USAGE_MUSIC_SOUNDTRACK and asset_id in heard_sections):
+                source_creator = _first_address(state["beneficiaries"]) or _first_address(state["creators"])
+                if source_creator and not addresses_equal(source_creator, owner) and not state["usage_paused"]:
+                    share_bps = (
+                        soundtrack_license_bps(state["usage_grants"])
+                        if usage_class == USAGE_MUSIC_SOUNDTRACK
+                        else redirect_share_bps(cfg, embedded_audio_only=True)
+                    )
+                    beneficiary = source_creator if share_bps else None
+            elif usage_class != USAGE_MUSIC_SOUNDTRACK:
                 source_creator = None
                 parent_id = state["lineage_parent_id"]
                 if parent_id and parent_id != asset_id:
@@ -1547,7 +1632,6 @@ class OracleWorker:
                     share_bps = redirect_share_bps(
                         cfg,
                         license_compensation_bps=state["license_compensation_bps"],
-                        embedded_audio_only=state["embedded_audio_only"],
                     )
                     reasoning_parts.append(f"asset {asset_id} derives from work by {source_creator}")
 
@@ -1619,8 +1703,10 @@ class OracleWorker:
             usage_class = usage_classes[asset_id]
             media_type = media_types[asset_id]
             component = (
-                MEDIA_COMPONENT_AUDIO
-                if usage_class == USAGE_MUSIC_SOUNDTRACK or media_type == 3
+                MEDIA_COMPONENT_AUDIO_NOT_DETECTED
+                if asset_id in not_detected
+                else MEDIA_COMPONENT_AUDIO
+                if asset_id in evidence_by_asset or media_type == 3
                 else MEDIA_COMPONENT_VIDEO
                 if media_type == 2
                 else MEDIA_COMPONENT_IMAGE
@@ -1632,11 +1718,7 @@ class OracleWorker:
                     usage_class=usage_class,
                     stem=0,
                     media_component=component,
-                    evidence_commitment=(
-                        audio_edit_recipe_commitment(audio_edit_recipe)
-                        if usage_class == USAGE_MUSIC_SOUNDTRACK
-                        else None
-                    ),
+                    evidence_commitment=audio_edit_recipe_commitment(evidence_by_asset.get(asset_id)),
                 )
             )
         calls = build_attach_and_analyze_calls(composition, attach)
