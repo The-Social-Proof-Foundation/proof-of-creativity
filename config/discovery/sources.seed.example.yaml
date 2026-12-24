@@ -1,0 +1,77 @@
+# Seed corpus sources: popular open-license media plus fingerprint-only archives.
+# New rows land as `pending`; approve them through /oracle/admin/seed before anything is fetched.
+# Each source lists `candidates` items, keeps the most popular `top_fraction`, and reruns every
+# `poll_every_hours`. After the first import, enabled and trust_score are edited in the database.
+
+- id: openverse-images
+  adapter_type: openverse
+  domain: creative
+  content_kind: media
+  trust_score: 0.8
+  enabled: true
+  config:
+    media: images
+    query: ""
+    licenses: [cc0, pdm, by, by-sa]
+    candidates: 1000
+    top_fraction: 0.15
+
+- id: openverse-audio
+  adapter_type: openverse
+  domain: creative
+  content_kind: media
+  trust_score: 0.8
+  enabled: true
+  config:
+    media: audio
+    query: music
+    candidates: 500
+    top_fraction: 0.15
+
+- id: commons-featured-pictures
+  adapter_type: wikimedia_commons
+  domain: creative
+  content_kind: media
+  trust_score: 0.9
+  enabled: true
+  config:
+    category: Featured pictures on Wikimedia Commons
+    candidates: 1000
+    top_fraction: 0.1
+
+# Needs FREESOUND_API_KEY. Uses the HQ mp3 preview; originals need OAuth.
+- id: freesound-popular
+  adapter_type: freesound
+  domain: creative
+  content_kind: media
+  trust_score: 0.75
+  enabled: true
+  config:
+    query: ""
+    candidates: 600
+    top_fraction: 0.2
+
+- id: archive-public-domain-films
+  adapter_type: internet_archive
+  domain: creative
+  content_kind: media
+  trust_score: 0.85
+  enabled: true
+  config:
+    query: "collection:(prelinger) AND mediatype:(movies)"
+    candidates: 500
+    top_fraction: 0.15
+
+# Vine uploads: not open-license, fingerprint-only. Creator names need an X handle set in review
+# before a vault can be made. Archive Team's bulk Vine crawl is stored as WARC files, which this
+# adapter cannot read, so the query targets items uploaded as individual videos.
+- id: archive-vine-uploads
+  adapter_type: internet_archive
+  domain: creative
+  content_kind: media
+  trust_score: 0.7
+  enabled: false
+  config:
+    query: "vine AND mediatype:(movies) AND format:(MPEG4 OR h.264)"
+    candidates: 1000
+    top_fraction: 0.2

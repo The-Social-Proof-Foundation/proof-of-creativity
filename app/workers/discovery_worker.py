@@ -48,6 +48,11 @@ class DiscoveryWorker:
             if not asset:
                 raise ValueError(f"discovery asset not found: {asset_id}")
 
+            # An asset un-approved after it was queued must not be fetched.
+            if self.repo.asset_review_status(asset_id) != "approved":
+                self.repo.complete_job(job_id, status="cancelled", error="asset not approved")
+                return
+
             state = self.repo.asset_lifecycle_state(asset_id)
             if state and state.is_at_least_indexed():
                 self.repo.complete_job(job_id, status="completed")
@@ -62,6 +67,7 @@ class DiscoveryWorker:
                 creator_tiktok_handle=asset.get("creator_tiktok_handle"),
                 creator_confidence=float(asset.get("creator_confidence") or 0),
                 creator_candidate_id=asset.get("creator_candidate_id"),
+                slice_test=bool(asset.get("seed")),
             )
             self.repo.transition_asset(asset_id, LifecycleEvent.EMBED_COMPLETE)
             self.repo.transition_asset(asset_id, LifecycleEvent.INDEX_COMPLETE)
@@ -71,6 +77,8 @@ class DiscoveryWorker:
                 embedding_version=result.embedding_version,
                 identity_hash=result.identity_hash,
             )
+            if result.slice_test is not None:
+                self.repo.set_slice_test(asset_id, result.slice_test.status, result.slice_test.score)
             self.repo.complete_job(job_id, status="completed")
             logger.info(
                 "Discovery embed job completed",

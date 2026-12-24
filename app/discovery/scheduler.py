@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import os
 import uuid
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import structlog
 
 from app.discovery.store import DiscoveryStore
 from app.discovery.sources.config_loader import SourceConfig, default_sources_config_path, load_sources_config
+from app.discovery.sources.open_media import ADAPTERS as OPEN_MEDIA_ADAPTERS, source_settings
 from app.discovery.sources.registry import discover_source
 
 logger = structlog.get_logger()
+
+SEED_POLL_EVERY_HOURS = 24.0
 
 CORPUS_NAMESPACE = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 
@@ -26,6 +31,10 @@ def embed_enabled() -> bool:
 
 def poll_interval_seconds() -> int:
     return int(os.getenv("DISCOVERY_POLL_INTERVAL_SECONDS", "30"))
+
+
+def seed_min_trust_score() -> float:
+    return float(os.getenv("SEED_MIN_TRUST_SCORE", "0.5"))
 
 
 def _source_uuid(source_id: str) -> str:
@@ -52,7 +61,18 @@ class DiscoveryScheduler:
                 trust_score=source.trust_score,
                 enabled=source.enabled,
                 config=source.raw,
+                preserve_controls=source.adapter_type in OPEN_MEDIA_ADAPTERS,
             )
+            if source.adapter_type in OPEN_MEDIA_ADAPTERS:
+                state = self.repo.source_state(source_pk) or {}
+                trust = float(state.get("trust_score", source.trust_score))
+                if (
+                    not state.get("enabled", True)
+                    or trust < seed_min_trust_score()
+                    or not self._due(source, state.get("last_polled_at"))
+                ):
+                    continue
+                source = replace(source, trust_score=trust)
             self.repo.touch_source_polled(source_pk)
             records = discover_source(source)
             stats["records"] += len(records)
@@ -60,7 +80,12 @@ class DiscoveryScheduler:
                 asset_id, created = self._ingest_record(source, source_pk, record)
                 if created:
                     stats["assets_new"] += 1
-                if embed_enabled() and self._should_embed(source, record):
+                # Seed sources land as `pending`; nothing is fetched or fingerprinted until approved.
+                if (
+                    embed_enabled()
+                    and self._should_embed(source, record)
+                    and self.repo.asset_review_status(asset_id) == "approved"
+                ):
                     job_id = self.repo.enqueue_embed_job(asset_id, priority_score=int(source.trust_score * 1000))
                     if job_id:
                         stats["jobs_enqueued"] += 1
@@ -77,7 +102,17 @@ class DiscoveryScheduler:
             creator_confidence=float(record.get("creator_confidence") or 0),
             metadata=record.get("metadata") or {},
             priority_score=int(float(record.get("trust_score") or source.trust_score) * 1000),
+            review_status=record.get("review_status") or "approved",
+            popularity_score=record.get("popularity_score"),
+            license=record.get("license"),
+            rights_class=record.get("rights_class"),
         )
+
+    @staticmethod
+    def _due(source: SourceConfig, last: datetime | None) -> bool:
+        """Seed sources call public APIs, so they run on their own slow cycle, not every poll."""
+        hours = float(source_settings(source).get("poll_every_hours") or SEED_POLL_EVERY_HOURS)
+        return last is None or datetime.now(timezone.utc) - last >= timedelta(hours=hours)
 
     @staticmethod
     def _should_embed(source: SourceConfig, record: dict) -> bool:

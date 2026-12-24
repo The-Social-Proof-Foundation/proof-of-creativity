@@ -203,9 +203,11 @@ app.add_middleware(
 )
 
 from app.api.rest.routes import router as oracle_rest_router
+from app.api.rest.seed_admin import router as seed_admin_router
 from app.api.ws.routes import router as oracle_ws_router
 
 app.include_router(oracle_rest_router)
+app.include_router(seed_admin_router)
 app.include_router(oracle_ws_router)
 
 

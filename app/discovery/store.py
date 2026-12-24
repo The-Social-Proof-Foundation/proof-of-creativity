@@ -34,19 +34,25 @@ class DiscoveryStore:
         trust_score: float,
         enabled: bool,
         config: dict | None = None,
+        preserve_controls: bool = False,
     ) -> str:
+        # With preserve_controls the YAML only seeds a new row; admin edits to enabled/trust stick.
+        controls = (
+            ""
+            if preserve_controls
+            else "trust_score = EXCLUDED.trust_score, enabled = EXCLUDED.enabled,"
+        )
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     INSERT INTO discovery_sources (
                         id, adapter_type, domain, trust_score, enabled, config, created_at, updated_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, NOW(), NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         adapter_type = EXCLUDED.adapter_type,
                         domain = EXCLUDED.domain,
-                        trust_score = EXCLUDED.trust_score,
-                        enabled = EXCLUDED.enabled,
+                        {controls}
                         config = EXCLUDED.config,
                         updated_at = NOW()
                     RETURNING id::text
@@ -72,6 +78,31 @@ class DiscoveryStore:
                     (source_id,),
                 )
                 conn.commit()
+
+    def source_state(self, source_id: str) -> dict | None:
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT enabled, trust_score, last_polled_at FROM discovery_sources WHERE id = %s",
+                    (source_id,),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def update_source(self, source_id: str, *, enabled: bool | None, trust_score: float | None) -> bool:
+        sets, params = ["updated_at = NOW()"], []
+        if enabled is not None:
+            sets.append("enabled = %s")
+            params.append(enabled)
+        if trust_score is not None:
+            sets.append("trust_score = %s")
+            params.append(trust_score)
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"UPDATE discovery_sources SET {', '.join(sets)} WHERE id = %s", (*params, source_id))
+                updated = cur.rowcount > 0
+                conn.commit()
+                return updated
 
     def resolve_or_create_candidate(
         self,
@@ -127,6 +158,10 @@ class DiscoveryStore:
         creator_confidence: float = 0.0,
         metadata: dict | None = None,
         priority_score: int = 0,
+        review_status: str = "approved",
+        popularity_score: float | None = None,
+        license: str | None = None,
+        rights_class: str | None = None,
     ) -> tuple[str, bool]:
         candidate_id = self.resolve_or_create_candidate(
             creator_x_handle=creator_x_handle,
@@ -139,9 +174,10 @@ class DiscoveryStore:
                     INSERT INTO discovery_assets (
                         id, source_id, external_source_url, canonical_metadata, media_type,
                         content_kind, lifecycle_state, source_trust_score, creator_confidence,
-                        creator_candidate_id, priority_score, discovered_at, updated_at
+                        creator_candidate_id, priority_score, review_status, popularity_score,
+                        license, rights_class, discovered_at, updated_at
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, 'discovered', %s, %s, %s, %s, NOW(), NOW()
+                        %s, %s, %s, %s, %s, %s, 'discovered', %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW()
                     )
                     ON CONFLICT (external_source_url) DO NOTHING
                     RETURNING id::text
@@ -157,6 +193,10 @@ class DiscoveryStore:
                         creator_confidence,
                         candidate_id,
                         priority_score,
+                        review_status,
+                        popularity_score,
+                        license,
+                        rights_class,
                     ),
                 )
                 inserted = cur.fetchone()
@@ -427,4 +467,189 @@ class DiscoveryStore:
             "creator_tiktok_handle": meta.get("creator_tiktok_handle"),
             "creator_confidence": float(asset.get("creator_confidence") or 0),
             "creator_candidate_id": str(candidate_id) if candidate_id else None,
+            # Seed adapters set a rights class; older discovery rows have none.
+            "seed": asset.get("rights_class") is not None,
         }
+
+    # --- Seed review controls -----------------------------------------------------------------
+
+    def asset_review_status(self, asset_id: str) -> str | None:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT review_status FROM discovery_assets WHERE id = %s", (asset_id,))
+                row = cur.fetchone()
+                return str(row[0]) if row else None
+
+    def list_sources(self) -> list[dict]:
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT s.id::text, s.adapter_type, s.domain, s.trust_score, s.enabled, s.config,
+                           s.last_polled_at,
+                           COUNT(a.id)::int AS asset_count,
+                           COUNT(a.id) FILTER (WHERE a.review_status = 'pending')::int AS pending_count,
+                           COUNT(a.id) FILTER (WHERE a.review_status = 'approved')::int AS approved_count
+                    FROM discovery_sources s
+                    LEFT JOIN discovery_assets a ON a.source_id = s.id
+                    GROUP BY s.id
+                    ORDER BY s.trust_score DESC
+                    """
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def list_review_assets(
+        self,
+        *,
+        review_status: str | None,
+        source_id: str | None,
+        limit: int,
+        offset: int,
+    ) -> list[dict]:
+        clauses, params = [], []
+        if review_status:
+            clauses.append("a.review_status = %s")
+            params.append(review_status)
+        if source_id:
+            clauses.append("a.source_id = %s")
+            params.append(source_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    SELECT a.id::text, a.source_id::text, a.external_source_url, a.media_type,
+                           a.canonical_metadata, a.review_status, a.lifecycle_state, a.popularity_score,
+                           a.license, a.rights_class, a.slice_test_status, a.slice_test_score,
+                           a.creator_candidate_id::text, c.primary_x_handle AS creator_x_handle
+                    FROM discovery_assets a
+                    LEFT JOIN creator_candidates c ON c.id = a.creator_candidate_id
+                    {where}
+                    ORDER BY a.popularity_score DESC NULLS LAST, a.discovered_at
+                    LIMIT %s OFFSET %s
+                    """,
+                    (*params, limit, offset),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def set_asset_review(self, asset_id: str, review_status: str) -> bool:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE discovery_assets
+                    SET review_status = %s, reviewed_at = NOW(), updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (review_status, asset_id),
+                )
+                updated = cur.rowcount > 0
+                conn.commit()
+                return updated
+
+    def attach_creator(self, asset_id: str, candidate_id: str) -> None:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE discovery_assets SET creator_candidate_id = %s, updated_at = NOW() WHERE id = %s",
+                    (candidate_id, asset_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO creator_candidate_assets (creator_candidate_id, discovery_asset_id, attribution_source)
+                    VALUES (%s, %s, 'review')
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (candidate_id, asset_id),
+                )
+                conn.commit()
+
+    def set_slice_test(self, asset_id: str, status: str, score: float | None) -> None:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE discovery_assets
+                    SET slice_test_status = %s, slice_test_score = %s, updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (status, score, asset_id),
+                )
+                conn.commit()
+
+    def list_creators(self, *, review_status: str | None, limit: int, offset: int) -> list[dict]:
+        where = "WHERE c.review_status = %s" if review_status else ""
+        params: list[Any] = [review_status] if review_status else []
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    SELECT c.id::text, c.primary_x_handle, c.identity_hash, c.display_name, c.aliases,
+                           c.platform_handles, c.creator_confidence, c.review_status, c.lifecycle_state,
+                           COUNT(ca.discovery_asset_id)::int AS asset_count
+                    FROM creator_candidates c
+                    LEFT JOIN creator_candidate_assets ca ON ca.creator_candidate_id = c.id
+                    {where}
+                    GROUP BY c.id
+                    ORDER BY asset_count DESC, c.created_at
+                    LIMIT %s OFFSET %s
+                    """,
+                    (*params, limit, offset),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def update_creator(
+        self,
+        candidate_id: str,
+        *,
+        review_status: str | None = None,
+        display_name: str | None = None,
+        tiktok_handle: str | None = None,
+        aliases: list[str] | None = None,
+    ) -> bool:
+        sets, params = ["updated_at = NOW()"], []
+        if review_status:
+            sets += ["review_status = %s", "reviewed_at = NOW()"]
+            params.append(review_status)
+        if display_name is not None:
+            sets.append("display_name = %s")
+            params.append(display_name)
+        if aliases is not None:
+            sets.append("aliases = %s")
+            params.append(json.dumps(aliases))
+        if tiktok_handle is not None:
+            sets.append("platform_handles = platform_handles || jsonb_build_object('tiktok', %s::text)")
+            params.append(tiktok_handle)
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE creator_candidates SET {', '.join(sets)} WHERE id = %s",
+                    (*params, candidate_id),
+                )
+                updated = cur.rowcount > 0
+                conn.commit()
+                return updated
+
+    def approved_creators_for_vaults(self, network: str, limit: int) -> list[dict]:
+        """Approved creators with an X handle whose vault is not provisioned on `network` yet."""
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT id::text, primary_x_handle, identity_hash
+                    FROM creator_candidates
+                    WHERE review_status = 'approved'
+                      AND primary_x_handle IS NOT NULL
+                      AND identity_hash IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM username_beneficiaries b
+                          WHERE b.network = %s
+                            AND b.identity_hash = creator_candidates.identity_hash
+                            AND b.provision_tx_digest IS NOT NULL
+                      )
+                    ORDER BY reviewed_at NULLS LAST, created_at
+                    LIMIT %s
+                    """,
+                    (network, limit),
+                )
+                return [dict(r) for r in cur.fetchall()]

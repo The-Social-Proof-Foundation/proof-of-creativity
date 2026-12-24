@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from app.discovery.sources.config_loader import SourceConfig, SourceEntry
+from app.discovery.sources.open_media import ADAPTERS as OPEN_MEDIA_ADAPTERS, discover_open_media
 from app.discovery.tiktok import PLATFORM_TIKTOK, canonical_tiktok_handle, parse_tiktok_url
 
 
@@ -115,4 +116,6 @@ def discover_source(config: SourceConfig) -> list[dict]:
         return discover_manual_curated(config)
     if config.adapter_type == "tiktok":
         return discover_tiktok(config)
+    if config.adapter_type in OPEN_MEDIA_ADAPTERS:
+        return discover_open_media(config)
     return []

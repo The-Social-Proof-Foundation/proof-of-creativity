@@ -16,7 +16,9 @@ from app.discovery.context import discovered_context
 from app.discovery.identity import resolve_identity_hash
 from app.discovery.tiktok import is_tiktok_url, resolve_embed_media_url
 from app.services.analysis.media_fetcher import download_media
+from app.discovery.slice_test import SliceTestResult, run_slice_test, slice_test_enabled
 from app.services.media_similarity import (
+    corpus_search_kwargs,
     detect_audio_similarity,
     detect_image_similarity,
     set_active_embedding_context,
@@ -36,6 +38,7 @@ class EmbedResult:
     embedding_version: str
     embedding_model: str
     identity_hash: str | None = None
+    slice_test: SliceTestResult | None = None
 
 
 def _normalize_media_type(media_type: str) -> str:
@@ -101,6 +104,7 @@ async def embed_discovered_asset(
     creator_confidence: float = 0.0,
     creator_candidate_id: str | None = None,
     creator_tiktok_handle: str | None = None,
+    slice_test: bool = False,
 ) -> EmbedResult:
     code = _media_type_code(media_type)
     identity_hash = resolve_identity_hash(creator_x_handle)
@@ -182,6 +186,17 @@ async def embed_discovered_asset(
 
         work_confidence = max((m.similarity_score for m in matches), default=cold_start_work_confidence())
         ctx.work_confidence = work_confidence
+        slice_result = None
+        if slice_test and slice_test_enabled() and code in (MEDIA_TYPE_AUDIO, MEDIA_TYPE_VIDEO):
+            slice_result = await asyncio.to_thread(
+                run_slice_test, path, media_id, corpus_search_kwargs()["corpus_scopes"]
+            )
+            logger.info(
+                "Discovery slice test",
+                discovery_asset_id=discovery_asset_id,
+                status=slice_result.status,
+                score=slice_result.score,
+            )
         logger.info(
             "Discovery asset embedded",
             discovery_asset_id=discovery_asset_id,
@@ -194,6 +209,7 @@ async def embed_discovered_asset(
             embedding_version=ctx.embedding_version,
             embedding_model=ctx.embedding_model,
             identity_hash=identity_hash,
+            slice_test=slice_result,
         )
     finally:
         set_active_embedding_context(None)

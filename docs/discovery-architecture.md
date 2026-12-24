@@ -47,6 +47,28 @@ match is routed to the wallet that verified that TikTok account with myso-identi
       title: Original clip
 ```
 
+## Seed corpus (fingerprint-only, review first)
+
+Seed adapters (`openverse`, `wikimedia_commons`, `freesound`, `internet_archive`) list popular
+media, keep the top `top_fraction` by each source's own popularity number, and insert rows as
+`review_status=pending`. Nothing is downloaded until a row is approved; the worker then fetches
+to a temp file, fingerprints it, runs the 24 s slice test (audio and video), and deletes the file.
+Example config: `config/discovery/sources.seed.example.yaml`.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `SEED_MIN_TRUST_SCORE` | `0.5` | Seed sources below this trust score are not polled |
+| `SEED_SLICE_TEST_ENABLED` | `true` | Run the 24 s slice test on seeded audio/video |
+| `FREESOUND_API_KEY` | unset | Required by the `freesound` adapter |
+
+Access to `/oracle/admin/seed/*` is by wallet, with no shared key. Each request is signed by the
+wallet that holds the on-chain `PoCAdminCap`, and the server checks both the signature and the cap
+through GraphQL. Use `scripts/seed_admin.py` to sign and send requests.
+
+Admin routes: list and edit sources, list and approve or reject assets (optionally setting the
+creator's X handle), add and approve creators, and `POST /oracle/admin/seed/vaults/provision`,
+which creates beneficiary vaults for approved creators. It is safe to rerun.
+
 ## Docker services
 
 ```bash
