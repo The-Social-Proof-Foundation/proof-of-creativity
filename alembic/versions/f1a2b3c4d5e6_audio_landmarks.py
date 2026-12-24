@@ -1,8 +1,7 @@
 """Store searchable audio landmarks.
 
 audio_fingerprints keeps one provenance row per recording; what it sounds like moves to
-audio_landmarks. The dropped columns only ever held empty fingerprints. Run
-scripts/rebuild_audio_landmarks.py afterwards to fingerprint media registered before this.
+audio_landmarks. The dropped columns only ever held empty fingerprints.
 """
 
 from alembic import op

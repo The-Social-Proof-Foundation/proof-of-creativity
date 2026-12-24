@@ -274,7 +274,6 @@ LIMIT 10;
 4. **Match** - `match_landmarks` keeps stretches with enough agreement and reports when each one starts and ends.
 5. **Credit** - [`app/services/sound_credit.py`](app/services/sound_credit.py) picks one owner per stretch from those fingerprint matches alone; what the poster declares has no say. A registered song wins, then the earliest video with that sound, and the earliest registration wins between copies. Each is attached to the post as its own media asset. Unregistered songs are never registered to the poster. A song earns the share in its license whenever it is heard, declared or not. A declared song that is not heard earns nothing and is recorded as not detected (`media_component` 4).
 
-Media registered before `audio_landmarks` existed needs one run of `python scripts/rebuild_audio_landmarks.py`.
 
 ### Multi-Modal Processing Pipeline
 
