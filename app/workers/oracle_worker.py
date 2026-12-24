@@ -48,6 +48,7 @@ from app.services.media_asset_submission import (
     ORIGINALITY_ORIGINAL,
     MediaResolutionResult,
     USAGE_MUSIC_SOUNDTRACK,
+    USAGE_REMIX,
     build_finalize_media_asset_move_call,
     build_submit_media_resolution_move_call,
     audio_rights_from_intent,
@@ -695,6 +696,7 @@ class OracleWorker:
                 submitter=submitter,
                 content_commitment_hex=content_hex,
                 fingerprint_commitment_hex=fp_hex,
+                parent_grants=self._copied_work_grants(lineage, submitter),
             )
 
         resolution = MediaResolutionResult(
@@ -830,6 +832,15 @@ class OracleWorker:
             int(cfg.get("video_threshold") or 95),
             int(cfg.get("audio_threshold") or 95),
         )
+
+    def _copied_work_grants(self, parent_id: str | None, submitter: str) -> list[dict] | None:
+        """Live grants of someone else's work being copied; None for original or the poster's own work."""
+        if not parent_id:
+            return None
+        parent = self._load_composition_asset(parent_id)
+        if any(addresses_equal(c, submitter) for c in parent["creators"]):
+            return None
+        return [] if parent["usage_paused"] else parent["usage_grants"]
 
     def _parent_post_asset_ids(self, parent_post_id: str | None) -> set[str]:
         if not parent_post_id:
@@ -1543,6 +1554,7 @@ class OracleWorker:
                 states[asset_id] = self._load_composition_asset(asset_id)
                 attach.append(asset_id)
         media_asset_ids = list(states)
+        replied_to = self._parent_post_asset_ids(payload.get("parent_post_id"))
 
         await event_bus.publish(
             "post.analysis.started",
@@ -1585,6 +1597,9 @@ class OracleWorker:
                 and role != "soundtrack"
                 and (media_type == MEDIA_TYPE_AUDIO or asset_id not in own_clips)
             )
+            if heard and media_type != MEDIA_TYPE_AUDIO:
+                # A reply plays the video it answers, which is a remix; any other post borrows its sound.
+                usage_class = USAGE_REMIX if asset_id in replied_to else USAGE_MUSIC_SOUNDTRACK
             if heard:
                 # Found by listening, not declared: always credited, and the contract mutes it when
                 # its owner doesn't allow the use.
@@ -1612,7 +1627,7 @@ class OracleWorker:
                 if source_creator and not addresses_equal(source_creator, owner) and not state["usage_paused"]:
                     share_bps = (
                         soundtrack_license_bps(state["usage_grants"])
-                        if usage_class == USAGE_MUSIC_SOUNDTRACK
+                        if media_type == MEDIA_TYPE_AUDIO
                         else redirect_share_bps(cfg, embedded_audio_only=True)
                     )
                     beneficiary = source_creator if share_bps else None

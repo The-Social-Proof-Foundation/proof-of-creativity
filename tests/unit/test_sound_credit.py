@@ -156,10 +156,24 @@ async def test_song_without_permission_is_credited_and_left_for_the_contract_to_
 async def test_sound_from_another_video_is_an_audio_entry_with_the_embedded_rate():
     _, rows, calls = await _post_with(row(ORIGINAL, "cv", media_type=2))
     analyze = calls["analyze_post_composition_from_parts"]
-    assert analyze[ARG_USAGE_CLASSES] == [1, 1]
+    assert analyze[ARG_USAGE_CLASSES] == [1, 5]
     assert analyze[ARG_SHARE_BPS] == ["3000", "7000"]
     assert calls["record_embedded_bindings_from_parts"][6] == [2, 3]
     assert rows[VIDEO]["lineage_parent_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_sound_of_the_video_being_replied_to_is_a_remix():
+    rows = {ORIGINAL: row(ORIGINAL, "cv", media_type=2)}
+    worker = make_worker(rows, analysis=_analysis(sounds=[heard("cv")]))
+    worker.posts.get.side_effect = lambda _net, pid: (
+        {"media_asset_ids": [ORIGINAL]} if pid == "0xparent" else {"post_id": pid, "creator_address": OWNER}
+    )
+    await _run(worker, {**_undeclared_job(), "payload": {**_undeclared_job()["payload"], "parent_post_id": "0xparent"}})
+    calls = {c["function"]: c["arguments"] for c in worker.submitter.submit_move_call_batch.call_args.args[0]}
+    assert calls["record_embedded_bindings_from_parts"][4] == [1, 7]
+    assert calls["record_embedded_bindings_from_parts"][6] == [2, 3]
+    assert calls["analyze_post_composition_from_parts"][ARG_SHARE_BPS] == ["3000", "7000"]
 
 
 @pytest.mark.asyncio

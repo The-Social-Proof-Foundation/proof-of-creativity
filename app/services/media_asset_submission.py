@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -45,6 +46,18 @@ USAGE_ADVERTISEMENT = 6
 USAGE_REMIX = 7
 USAGE_DOWNLOAD = 8
 USAGE_STREAM = 9
+
+# What a new picture or video allows until its owner changes it: everything but ads.
+DEFAULT_VISUAL_USAGES = (
+    USAGE_SOCIAL_POST,
+    USAGE_PROFILE_PICTURE,
+    USAGE_COVER_PHOTO,
+    USAGE_ARTICLE_EMBED,
+    USAGE_MUSIC_SOUNDTRACK,
+    USAGE_REMIX,
+    USAGE_DOWNLOAD,
+    USAGE_STREAM,
+)
 
 LICENSE_NON_EXCLUSIVE = 1
 LICENSE_ROYALTY_FREE = 3
@@ -376,13 +389,28 @@ def verified_visual_registration_rights(
     submitter: str,
     content_commitment_hex: str,
     fingerprint_commitment_hex: str,
+    parent_grants: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Narrow legacy image/video registration rights backed by analyzed commitments."""
+    """Default image/video rights: free with credit, commercial use included, no ads.
+
+    ``parent_grants`` are the live grants of someone else's work this one copies. The copy
+    can be posted, but never allows a use the original doesn't.
+    """
     evidence = hashlib.sha256(
         bytes.fromhex(content_commitment_hex.removeprefix("0x"))
         + bytes.fromhex(fingerprint_commitment_hex.removeprefix("0x"))
     ).digest()
-    rights = required_rights_for_usage(USAGE_SOCIAL_POST)
+    now_ms = int(time.time() * 1000)
+    usages = [
+        usage
+        for usage in DEFAULT_VISUAL_USAGES
+        if parent_grants is None
+        or usage == USAGE_SOCIAL_POST
+        or usage_permitted({"usage_grants": parent_grants}, usage, now_ms=now_ms)
+    ]
+    rights = 0
+    for usage in usages:
+        rights |= required_rights_for_usage(usage)
     return {
         "claims": [
             default_claim(
@@ -401,18 +429,19 @@ def verified_visual_registration_rights(
         ],
         "usage_grants": [
             {
-                "usage_class": USAGE_SOCIAL_POST,
-                "granted_rights": rights,
+                "usage_class": usage,
+                "granted_rights": required_rights_for_usage(usage),
                 "license_type": LICENSE_ROYALTY_FREE,
                 "compensation_type": COMPENSATION_NONE,
                 "compensation_bps": 0,
                 "attribution_required": True,
-                "derivatives_permitted": False,
-                "commercial_use_permitted": False,
+                "derivatives_permitted": _usage_requires_derivatives(usage),
+                "commercial_use_permitted": True,
                 "effective_from": 0,
                 "expires_at": None,
                 "revocable": True,
             }
+            for usage in usages
         ],
     }
 

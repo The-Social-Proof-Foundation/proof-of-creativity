@@ -483,6 +483,7 @@ class GrpcSyncService:
                 job_type="analyze_composition",
                 payload={
                     "media_asset_ids": plan["media_asset_ids"],
+                    "parent_post_id": parsed.get("parent_post_id"),
                     "spt_id": parsed.get("spt_id"),
                     "tx_digest": event.transaction_digest,
                     "platform_id": platform_id,
