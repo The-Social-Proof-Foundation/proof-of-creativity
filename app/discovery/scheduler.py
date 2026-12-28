@@ -115,10 +115,18 @@ class DiscoveryScheduler:
                     job_id = self.repo.enqueue_embed_job(asset_id, priority_score=int(source.trust_score * 1000))
                     if job_id:
                         stats["jobs_enqueued"] += 1
+        # Admission and registration run separately (`advance`), so two never race on one asset.
+        return stats
+
+    def advance(self) -> dict[str, int]:
+        """The quick part of a poll, run on its own every few seconds: admit seed works to
+        fingerprinting at the ramp's pace and queue on-chain registration for finished ones."""
+        stats = {"seed_admitted": 0, "anchors_queued": 0}
+        if not discovery_enabled():
+            return stats
+        import_settings = SeedRampSettings.from_row(self.repo.seed_import_settings())
         if embed_enabled():
-            admitted = self._admit_seed_backlog(import_settings)
-            stats["seed_admitted"] = admitted
-            stats["jobs_enqueued"] += admitted
+            stats["seed_admitted"] = self._admit_seed_backlog(import_settings)
         if not import_settings.paused:
             stats["anchors_queued"] = self._queue_anchors()
         return stats

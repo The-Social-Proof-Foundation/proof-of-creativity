@@ -56,6 +56,7 @@ class DiscoveryWorker:
         # Listing sources is slow (paced to stay under their rate limits), so it runs on its own
         # and fingerprinting never waits for it.
         poller = asyncio.create_task(self._poll_forever())
+        advancer = asyncio.create_task(self._advance_forever())
         try:
             while True:
                 job = self.repo.claim_next_embed_job()
@@ -65,6 +66,18 @@ class DiscoveryWorker:
                 await self._process_job(job)
         finally:
             poller.cancel()
+            advancer.cancel()
+
+    async def _advance_forever(self) -> None:
+        """Admission and on-chain registration, every 15 s, never behind a slow source listing."""
+        while True:
+            try:
+                stats = await asyncio.to_thread(self.scheduler.advance)
+                if stats["seed_admitted"] or stats["anchors_queued"]:
+                    logger.info("Discovery advanced", **stats)
+            except Exception as exc:
+                logger.exception("Discovery advance failed", error=str(exc))
+            await asyncio.sleep(15)
 
     async def _poll_forever(self) -> None:
         while True:
