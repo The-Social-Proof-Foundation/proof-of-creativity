@@ -15,6 +15,7 @@ from app.chain.event_parser import (
     infer_media_type,
     parse_post_created,
     parse_post_audio_metadata,
+    parse_post_usage_rights,
     plan_post_media_jobs,
 )
 from app.chain.grpc_client import (
@@ -520,6 +521,7 @@ class GrpcSyncService:
                     "spt_id": parsed.get("spt_id"),
                     "tx_digest": event.transaction_digest,
                     "platform_id": platform_id,
+                    "usage_rights": parse_post_usage_rights(metadata_json),
                     **audio_metadata,
                 },
             )

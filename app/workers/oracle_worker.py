@@ -710,11 +710,13 @@ class OracleWorker:
                 content_commitment_hex=content_hex,
             )
         else:
+            selected = payload.get("usage_rights")
             rights_payload = verified_visual_registration_rights(
                 submitter=submitter,
                 content_commitment_hex=content_hex,
                 fingerprint_commitment_hex=fp_hex,
                 parent_grants=self._copied_work_grants(lineage, submitter),
+                selected_usages=[int(u) for u in selected] if isinstance(selected, list) else None,
             )
 
         resolution = MediaResolutionResult(

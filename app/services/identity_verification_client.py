@@ -200,6 +200,7 @@ class IdentityVerificationClient:
         beneficiary_id: str,
         wallet: str,
         session_jwt: str | None = None,
+        return_to: str | None = None,
     ) -> str:
         if not self.enabled:
             raise RuntimeError("MYSO_IDENTITY_VERIFICATION_URL is not configured")
@@ -209,6 +210,8 @@ class IdentityVerificationClient:
             "beneficiary_id": beneficiary_id,
             "wallet": wallet,
         }
+        if return_to:
+            payload["return_to"] = return_to
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 url,

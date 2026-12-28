@@ -47,7 +47,20 @@ USAGE_REMIX = 7
 USAGE_DOWNLOAD = 8
 USAGE_STREAM = 9
 
-# What a new picture or video allows until its owner changes it: everything but ads.
+# Every use a picture or video's owner may grant when posting it.
+SELECTABLE_VISUAL_USAGES = (
+    USAGE_SOCIAL_POST,
+    USAGE_PROFILE_PICTURE,
+    USAGE_COVER_PHOTO,
+    USAGE_ARTICLE_EMBED,
+    USAGE_MUSIC_SOUNDTRACK,
+    USAGE_ADVERTISEMENT,
+    USAGE_REMIX,
+    USAGE_DOWNLOAD,
+    USAGE_STREAM,
+)
+
+# What a new picture or video allows when its owner chose nothing: everything but ads.
 DEFAULT_VISUAL_USAGES = (
     USAGE_SOCIAL_POST,
     USAGE_PROFILE_PICTURE,
@@ -390,27 +403,33 @@ def verified_visual_registration_rights(
     content_commitment_hex: str,
     fingerprint_commitment_hex: str,
     parent_grants: list[dict[str, Any]] | None = None,
+    selected_usages: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Default image/video rights: free with credit, commercial use included, no ads.
+    """Image/video rights: free with credit and commercial use included.
 
-    ``parent_grants`` are the live grants of someone else's work this one copies. The copy
-    can be posted, but never allows a use the original doesn't.
+    ``selected_usages`` are the uses the poster chose to grant; None means the defaults
+    (everything but ads). ``parent_grants`` are the live grants of someone else's work this one
+    copies. The copy can be posted, but never allows a use the original doesn't.
     """
     evidence = hashlib.sha256(
         bytes.fromhex(content_commitment_hex.removeprefix("0x"))
         + bytes.fromhex(fingerprint_commitment_hex.removeprefix("0x"))
     ).digest()
     now_ms = int(time.time() * 1000)
-    usages = [
+    candidates = DEFAULT_VISUAL_USAGES if selected_usages is None else SELECTABLE_VISUAL_USAGES
+    allowed = [
         usage
-        for usage in DEFAULT_VISUAL_USAGES
+        for usage in candidates
         if parent_grants is None
         or usage == USAGE_SOCIAL_POST
         or usage_permitted({"usage_grants": parent_grants}, usage, now_ms=now_ms)
     ]
+    # The owner controls every right they could grant, even the uses they chose to withhold.
     rights = 0
-    for usage in usages:
+    for usage in allowed:
         rights |= required_rights_for_usage(usage)
+    chosen = None if selected_usages is None else set(selected_usages)
+    usages = [usage for usage in allowed if chosen is None or usage in chosen]
     return {
         "claims": [
             default_claim(

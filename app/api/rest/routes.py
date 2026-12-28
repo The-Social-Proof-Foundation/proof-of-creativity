@@ -91,6 +91,8 @@ class BeneficiaryClaimRequest(BaseModel):
 class PocClaimOAuthStartRequest(BaseModel):
     claimant_address: str
     beneficiary_id: str
+    # App URL the identity service's result page returns to (closes an in-app sign-in sheet).
+    return_to: str | None = None
 
 
 class BeneficiaryTransferProposalRequest(BaseModel):
@@ -406,6 +408,7 @@ async def start_claim_oauth(
         beneficiary_id=body.beneficiary_id,
         wallet=body.claimant_address,
         session_jwt=session_jwt,
+        return_to=body.return_to,
     )
     return {
         "network": net,

@@ -50,3 +50,28 @@ async def test_registering_a_copy_checks_who_made_the_original(creator, expected
     worker = make_worker(rows, analysis=_analysis(matches=[_match("corpus-orig", 0.97)]))
     await _register(worker)
     assert _usages(rows[VIDEO]["rights_json"]) == expected
+
+
+def test_poster_choice_grants_only_the_chosen_uses():
+    rights = _rights(selected_usages=[USAGE_SOCIAL_POST, USAGE_ADVERTISEMENT])
+    assert _usages(rights) == {USAGE_SOCIAL_POST, USAGE_ADVERTISEMENT}
+    # Withheld uses stay under the owner's control.
+    assert rights["claims"][1]["rights_mask"] == _rights()["claims"][1]["rights_mask"]
+
+
+def test_poster_may_grant_nothing():
+    assert _usages(_rights(selected_usages=[])) == set()
+
+
+def test_poster_choice_is_still_capped_by_the_original():
+    parent = [g for g in _rights()["usage_grants"] if g["usage_class"] != USAGE_REMIX]
+    rights = _rights(parent_grants=parent, selected_usages=[USAGE_REMIX, USAGE_DOWNLOAD])
+    assert _usages(rights) == {USAGE_DOWNLOAD}
+
+
+def test_usage_rights_parsed_from_post_metadata():
+    from app.chain.event_parser import parse_post_usage_rights
+
+    assert parse_post_usage_rights('{"usage_rights": [1, "6", 1, "x"]}') == [1, 6]
+    assert parse_post_usage_rights('{"usage_rights": []}') == []
+    assert parse_post_usage_rights('{"content_commitment": "ab"}') is None

@@ -167,6 +167,29 @@ def parse_post_audio_metadata(metadata_json: str | None) -> dict:
     }
 
 
+def parse_post_usage_rights(metadata_json: str | None) -> list[int] | None:
+    """Usage classes the poster chose to grant (`usage_rights` in metadata), or None for defaults.
+
+    The metadata is part of the poster's own signed `create_post`, so the choice needs no
+    separate signature.
+    """
+    data = _metadata_dict(metadata_json)
+    if not data or "usage_rights" not in data:
+        return None
+    raw = data.get("usage_rights")
+    if not isinstance(raw, list):
+        return None
+    usages: list[int] = []
+    for value in raw:
+        try:
+            usage = int(value)
+        except (TypeError, ValueError):
+            continue
+        if usage not in usages:
+            usages.append(usage)
+    return usages
+
+
 def parse_post_created(payload: dict[str, Any]) -> dict[str, Any] | None:
     post_id = payload.get("post_id") or payload.get("post") or payload.get("id")
     if not post_id:
