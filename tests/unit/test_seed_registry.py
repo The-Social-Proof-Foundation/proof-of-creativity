@@ -207,3 +207,36 @@ def test_max_assets_caps_new_rows_per_source():
     assert scheduler._room_left(uncapped, "pk") is None
     # A staff override wins over the YAML cap.
     assert scheduler._room_left(capped, "pk", override=6500) == 510
+
+
+# --- Creators linked by their source -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("https://twitter.com/AnnSmith", "annsmith"),
+        ("https://x.com/@ann_smith/status/1", "ann_smith"),
+        ('<a href="https://twitter.com/annsmith">Ann</a>', "annsmith"),
+        ("https://twitter.com/intent/tweet?text=x", None),
+        ("https://www.flickr.com/photos/ann", None),
+        ("Ann Smith", None),
+        (None, None),
+    ],
+)
+def test_x_handle_comes_only_from_a_profile_link(text, expected):
+    assert open_media.x_handle_from(text) == expected
+
+
+def test_a_source_linked_creator_is_approved_only_when_the_source_is():
+    linked = {"url": "https://a/1.jpg", "license": "cc0", "creator_url": "https://twitter.com/ann"}
+    auto = SourceConfig(id="ov", adapter_type="openverse", raw={"config": {"auto_approve": True}})
+    manual = SourceConfig(id="ov", adapter_type="openverse", raw={"config": {}})
+    record = open_media.parse_openverse_results(auto, "images", [linked], offset=0, total=1)[0]
+    assert record["creator_x_handle"] == "ann"
+    assert record["creator_confidence"] >= 0.85
+    assert record["approve_creator"] is True
+    assert open_media.parse_openverse_results(manual, "images", [linked], offset=0, total=1)[0]["approve_creator"] is False
+    unlinked = {"url": "https://a/2.jpg", "license": "cc0", "creator": "Ann"}
+    record = open_media.parse_openverse_results(auto, "images", [unlinked], offset=0, total=1)[0]
+    assert record["creator_x_handle"] is None and record["approve_creator"] is False

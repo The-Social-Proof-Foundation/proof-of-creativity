@@ -193,3 +193,82 @@ async def provision_vaults(
     limit: int = Query(default=20, ge=1, le=MAX_VAULTS_PER_CALL),
 ):
     return await provision_seed_vaults(network or active_networks()[0], limit)
+
+
+# --- Seed import controls (ramp, pause, per-source caps) ----------------------------------------
+
+
+class ImportSettingsUpdate(BaseModel):
+    paused: bool | None = None
+    ramp_start: int | None = None
+    ramp_per_day: int | None = None
+    total_target: int | None = None
+    max_failure_rate: float | None = None
+
+
+class SourceControlsUpdate(BaseModel):
+    enabled: bool | None = None
+    trust_score: float | None = Field(default=None, ge=0, le=1)
+    max_assets: int | None = Field(default=None, ge=0, le=1_000_000)
+    clear_max_assets: bool = False
+
+
+def import_overview(network: str) -> dict:
+    from datetime import datetime, timezone
+
+    from app.discovery.seed_ramp import SeedRampSettings, is_holding, ramp_cap
+
+    row = store.seed_import_settings()
+    settings = SeedRampSettings.from_row(row)
+    snapshot = store.seed_ramp_snapshot()
+    return {
+        "network": network,
+        "settings": {
+            k: row.get(k)
+            for k in ("paused", "ramp_start", "ramp_per_day", "total_target", "max_failure_rate", "updated_by", "updated_at")
+        },
+        "ramp": {
+            "admitted": snapshot.admitted,
+            "cap_today": ramp_cap(settings, snapshot.first_admitted_at, datetime.now(timezone.utc)),
+            "started_at": snapshot.first_admitted_at,
+            "recent_jobs": snapshot.recent_jobs,
+            "recent_failed": snapshot.recent_failed,
+            "holding": is_holding(settings, snapshot),
+        },
+        "registry": store.seed_registry_counts(network),
+        "sources": store.seed_source_stats(),
+    }
+
+
+@router.get("/import")
+async def get_import(network: str | None = None):
+    return import_overview(_admin_network(network))
+
+
+@router.put("/import/settings")
+async def put_import_settings(body: ImportSettingsUpdate, network: str | None = None, admin: str = Depends(require_poc_admin)):
+    changes = {}
+    for key, (low, high) in DiscoveryStore.IMPORT_SETTINGS.items():
+        value = getattr(body, key)
+        if value is None:
+            continue
+        if not low <= value <= high:
+            raise HTTPException(status_code=400, detail=f"{key} must be between {low} and {high}")
+        changes[key] = value
+    if not changes:
+        raise HTTPException(status_code=400, detail="No settings to change")
+    store.update_seed_import_settings(changes, admin)
+    return import_overview(_admin_network(network))
+
+
+@router.put("/import/sources/{source_id}")
+async def put_import_source(source_id: str, body: SourceControlsUpdate, network: str | None = None):
+    if not store.update_source_controls(
+        source_id,
+        enabled=body.enabled,
+        trust_score=body.trust_score,
+        max_assets=body.max_assets,
+        clear_max_assets=body.clear_max_assets,
+    ):
+        raise HTTPException(status_code=404, detail="Source not found")
+    return import_overview(_admin_network(network))

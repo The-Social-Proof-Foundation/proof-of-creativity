@@ -166,11 +166,14 @@ class DiscoveryStore:
         popularity_score: float | None = None,
         license: str | None = None,
         rights_class: str | None = None,
+        approve_creator: bool = False,
     ) -> tuple[str, bool]:
         candidate_id = self.resolve_or_create_candidate(
             creator_x_handle=creator_x_handle,
             creator_confidence=creator_confidence,
         )
+        if candidate_id and approve_creator:
+            self.approve_candidate_if_pending(candidate_id)
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -642,10 +645,21 @@ class DiscoveryStore:
                 )
                 conn.commit()
 
-    def reusable_catalog(self, *, after: tuple[datetime, str] | None, limit: int) -> list[dict]:
-        """Seed works others may repost: open license, fingerprinted, and not a copy of another
-        row. Ordered by (updated_at, id) so callers can sync incrementally."""
-        params: list[Any] = []
+    _REUSABLE = """
+        a.rights_class = 'open'
+        AND a.review_status = 'approved'
+        AND a.duplicate_of_asset_id IS NULL
+        AND a.corpus_media_id IS NOT NULL
+        AND a.lifecycle_state IN (
+            'indexed', 'matched', 'provenance_confirmed', 'vault_eligible', 'vault_created', 'claimed'
+        )
+    """
+
+    def reusable_catalog(self, *, network: str, after: tuple[datetime, str] | None, limit: int) -> list[dict]:
+        """Seed works others may repost and that are registered on `network`: open license,
+        fingerprinted, not a copy of another row. Ordered by (updated_at, id) for incremental sync;
+        registering a work's anchor touches `updated_at`, so the work appears once it can be used."""
+        params: list[Any] = [network]
         cursor_sql = ""
         if after is not None:
             cursor_sql = "AND (a.updated_at, a.id) > (%s, %s::uuid)"
@@ -657,16 +671,12 @@ class DiscoveryStore:
                     f"""
                     SELECT a.id::text AS discovery_asset_id, a.external_source_url, a.media_type,
                            a.license, a.popularity_score, a.canonical_metadata, a.slice_test_status,
-                           a.updated_at, s.adapter_type AS source
+                           a.updated_at, s.adapter_type AS source, m.asset_id AS anchor_asset_id
                     FROM discovery_assets a
+                    JOIN chain_media_assets m
+                        ON m.network = %s AND m.corpus_media_id = a.corpus_media_id
                     LEFT JOIN discovery_sources s ON s.id = a.source_id
-                    WHERE a.rights_class = 'open'
-                      AND a.review_status = 'approved'
-                      AND a.duplicate_of_asset_id IS NULL
-                      AND a.lifecycle_state IN (
-                          'indexed', 'matched', 'provenance_confirmed', 'vault_eligible',
-                          'vault_created', 'claimed'
-                      )
+                    WHERE {self._REUSABLE}
                       {cursor_sql}
                     ORDER BY a.updated_at, a.id
                     LIMIT %s
@@ -674,6 +684,32 @@ class DiscoveryStore:
                     params,
                 )
                 return [dict(r) for r in cur.fetchall()]
+
+    def assets_needing_anchor(self, network: str, limit: int) -> list[str]:
+        """Reusable seed works not yet registered on `network`, most popular first."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT a.id::text
+                    FROM discovery_assets a
+                    WHERE {self._REUSABLE}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM chain_media_assets m
+                          WHERE m.network = %s AND m.corpus_media_id = a.corpus_media_id
+                      )
+                    ORDER BY a.popularity_score DESC NULLS LAST, a.discovered_at
+                    LIMIT %s
+                    """,
+                    (network, limit),
+                )
+                return [r[0] for r in cur.fetchall()]
+
+    def touch_asset(self, asset_id: str) -> None:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE discovery_assets SET updated_at = NOW() WHERE id = %s", (asset_id,))
+                conn.commit()
 
     def match_rights(self, asset_id: str) -> dict | None:
         """What a match against this asset may decide: its rights class and whether its creator
@@ -823,6 +859,40 @@ class DiscoveryStore:
                     (*params, limit, offset),
                 )
                 return [dict(r) for r in cur.fetchall()]
+
+    def approve_candidate_if_pending(self, candidate_id: str) -> None:
+        """Approve a creator their source vouched for; a staff rejection is never overturned."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE creator_candidates
+                    SET review_status = 'approved', reviewed_at = NOW(), updated_at = NOW()
+                    WHERE id = %s AND review_status = 'pending'
+                    """,
+                    (candidate_id,),
+                )
+                conn.commit()
+
+    def seed_registry_counts(self, network: str) -> dict:
+        """How much of the registry is on chain and paying creators on `network`."""
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    SELECT
+                      (SELECT COUNT(*)::int FROM discovery_assets a WHERE {self._REUSABLE}) AS reusable,
+                      (SELECT COUNT(*)::int FROM discovery_assets a
+                         JOIN chain_media_assets m ON m.network = %s AND m.corpus_media_id = a.corpus_media_id
+                         WHERE a.rights_class IS NOT NULL) AS on_chain,
+                      (SELECT COUNT(*)::int FROM creator_candidates WHERE review_status = 'approved') AS approved_creators,
+                      (SELECT COUNT(*)::int FROM creator_candidates c
+                         JOIN username_beneficiaries b ON b.network = %s AND b.identity_hash = c.identity_hash
+                         WHERE c.review_status = 'approved' AND b.provision_tx_digest IS NOT NULL) AS vaults
+                    """,
+                    (network, network),
+                )
+                return dict(cur.fetchone())
 
     def update_creator(
         self,

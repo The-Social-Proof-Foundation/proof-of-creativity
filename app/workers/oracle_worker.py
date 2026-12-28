@@ -983,7 +983,7 @@ class OracleWorker:
         return None
 
     async def _process_anchor_seed_asset(self, job: dict) -> dict:
-        """Register a reusable seed work as its anchor MediaAsset, ahead of any upload."""
+        """Register a reusable seed work as its anchor MediaAsset (queued by the discovery scheduler)."""
         payload = job.get("payload") or {}
         if isinstance(payload, str):
             import json
@@ -1050,6 +1050,8 @@ class OracleWorker:
                 }
             },
         )
+        # The public catalog syncs by updated_at: this makes the work show up there now.
+        self.discovery.touch_asset(str(source["discovery_asset_id"]))
         logger.info(
             "Seed work registered as anchor asset",
             discovery_asset_id=source["discovery_asset_id"],

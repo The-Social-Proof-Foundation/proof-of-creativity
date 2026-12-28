@@ -16,6 +16,7 @@ Source `config:` keys shared by every adapter:
 from __future__ import annotations
 
 import math
+import re
 import time
 from typing import Any, Callable
 
@@ -92,6 +93,22 @@ def normalize_license(raw: str | None) -> str | None:
     return code or None
 
 
+_X_PROFILE = re.compile(r"(?:^|[/\s\"'=])(?:www\.)?(?:twitter|x)\.com/@?([A-Za-z0-9_]{1,15})(?=[/?#\"'\s<]|$)", re.I)
+_X_NOT_PROFILES = frozenset({"home", "intent", "share", "i", "search", "hashtag", "explore", "settings", "login"})
+
+# The source itself links the creator to this X profile; a name match alone never counts.
+SOURCE_LINKED_CREATOR_CONFIDENCE = 0.9
+
+
+def x_handle_from(text: str | None) -> str | None:
+    """The X handle a creator link or the source's creator HTML points to, if any."""
+    for match in _X_PROFILE.finditer(text or ""):
+        handle = match.group(1)
+        if handle.lower() not in _X_NOT_PROFILES:
+            return handle.lower()
+    return None
+
+
 def select_top(records: list[dict], fraction: float) -> list[dict]:
     """The most popular `fraction` of records (at least one), highest first."""
     if not records:
@@ -114,8 +131,10 @@ def _record(
     popularity: float,
     page_url: str | None,
     extra: dict | None = None,
+    creator_link: str | None = None,
 ) -> dict:
     cfg = source_settings(source)
+    handle = x_handle_from(creator_link)
     metadata = {
         "title": title,
         "source": source.adapter_type,
@@ -130,7 +149,10 @@ def _record(
         "media_type": media_type,
         "content_kind": "media",
         "title": title,
-        "creator_x_handle": None,
+        "creator_x_handle": handle,
+        "creator_confidence": SOURCE_LINKED_CREATOR_CONFIDENCE if handle else 0.0,
+        # Approved sources vouch for their own creator links, so the creator is approved with them.
+        "approve_creator": bool(handle and cfg.get("auto_approve")),
         "trust_score": source.trust_score,
         "popularity_score": float(popularity),
         "license": license_code,
@@ -162,6 +184,7 @@ def parse_openverse_results(source: SourceConfig, media: str, results: list[dict
                 license_url=item.get("license_url"),
                 popularity=total - (offset + i),
                 page_url=item.get("foreign_landing_url"),
+                creator_link=item.get("creator_url"),
                 extra={
                     "provider": item.get("provider") or item.get("source"),
                     # Openverse audio: music, sound_effect, podcast, audiobook, news, pronunciation.
@@ -232,6 +255,7 @@ def parse_commons_pages(source: SourceConfig, pages: dict) -> list[dict]:
                 license_url=_commons_meta(ext, "LicenseUrl"),
                 popularity=len(page.get("globalusage") or []),
                 page_url=info.get("descriptionurl"),
+                creator_link=_commons_meta(ext, "Artist"),
             )
         )
     return records

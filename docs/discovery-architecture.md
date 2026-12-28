@@ -92,24 +92,32 @@ credit where the license asks for it; any other license allows only credited, no
 social posts. Anchors commit to the seed record, not file bytes, because raw seed media is never
 stored.
 
-### Reposting seeded works (`/oracle/seed/*`)
+### Reposting seeded works (public catalog)
 
-DripDrop signs these calls with the key ring both services already share for video source access
-(`VIDEO_POC_HMAC_KEYS`): HMAC-SHA256 over `<timestamp>.<METHOD> <path?query>\n<body>`, sent as
-`X-Key-Id`, `X-Timestamp` and `X-Signature`.
+Every reusable seed work (open license, fingerprinted, not a copy) is registered on chain by PoC
+itself: each discovery poll queues up to 25 `anchor_seed_asset` oracle jobs per network, most
+popular first, unless the import is paused. `GET /oracle/seed/catalog?cursor=&limit=&network=` is
+public and read-only: it lists the registered works with their `anchor_asset_id`, title, creator,
+license and source page, in `(updated_at, id)` order.
 
-- `GET /oracle/seed/catalog?cursor=&limit=` lists open-license, fingerprinted, non-duplicate
-  seed works with title, creator, license and source page, in `(updated_at, id)` order.
-- `POST /oracle/seed/anchors {discovery_asset_id}` returns the work's anchor MediaAsset id, or
-  queues an `anchor_seed_asset` oracle job and answers `pending`.
-- `GET /oracle/seed/attribution/{post_id}?discovery_asset_id=` is `attributed` once the synced
-  post lists the anchor in `media_asset_ids` and composition analysis has run.
-- `GET /oracle/seed/import`, `PUT /oracle/seed/import/settings` and
-  `PUT /oracle/seed/import/sources/{id}` read and edit the ramp, the pause and per-source caps.
+Any platform reposts a work with an ordinary post that lists `anchor_asset_id` in
+`create_post(media_asset_ids)`. PoC reads the post from the chain like any other and runs
+composition analysis; nothing new is registered for the clip and the poster is never an author.
+Platforms need no key or account with PoC.
 
-A repost passes the anchor id in `create_post(media_asset_ids)` and no clip commitments, so the
-oracle goes straight to composition analysis. No new MediaAsset is registered for the clip, and
-the page posting it is never recorded as an author.
+### Creator vaults
+
+When a source links a work's creator to an X profile (Openverse `creator_url`, a Commons artist
+link) and the source is `auto_approve`, the creator is approved with it; a name alone never counts,
+and a staff rejection is never overturned. The discovery worker provisions beneficiary vaults for
+approved creators every 10 minutes (20 per network per run), and their works' anchors credit the
+vault. Everyone else's works are held by the oracle wallet until the creator claims them.
+
+### Import controls
+
+`GET /oracle/admin/seed/import`, `PUT /oracle/admin/seed/import/settings` and
+`PUT /oracle/admin/seed/import/sources/{id}` read and edit the ramp, the pause and per-source caps.
+Like the other `/oracle/admin/seed` routes they must be signed by the wallet holding `PoCAdminCap`.
 
 A match never pays a seeded work's creator unless that creator was approved: the off-network
 escrow path ignores the identity on unapproved seed rows.

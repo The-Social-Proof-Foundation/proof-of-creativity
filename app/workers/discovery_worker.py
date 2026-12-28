@@ -14,11 +14,42 @@ from app.discovery.scheduler import DiscoveryScheduler, poll_interval_seconds
 
 logger = structlog.get_logger()
 
+VAULT_PROVISION_EVERY_SECONDS = 600
+VAULTS_PER_RUN = 20
+
 
 class DiscoveryWorker:
     def __init__(self) -> None:
         self.repo = DiscoveryStore()
         self.scheduler = DiscoveryScheduler()
+        self._last_vault_run = 0.0
+
+    async def provision_vaults(self) -> None:
+        """Create beneficiary vaults for approved seed creators, so their works pay them from the
+        first repost. Each run is capped; the rest wait for the next one."""
+        import time
+
+        from app.discovery.seed_ramp import SeedRampSettings
+        from app.network_config import active_networks
+        from app.services.seed_vaults import provision_seed_vaults
+
+        if time.monotonic() - self._last_vault_run < VAULT_PROVISION_EVERY_SECONDS:
+            return
+        self._last_vault_run = time.monotonic()
+        if SeedRampSettings.from_row(self.repo.seed_import_settings()).paused:
+            return
+        for network in active_networks():
+            try:
+                result = await provision_seed_vaults(network, VAULTS_PER_RUN)
+                if result["provisioned"] or result["failed"]:
+                    logger.info(
+                        "Seed vaults provisioned",
+                        network=network,
+                        provisioned=len(result["provisioned"]),
+                        failed=len(result["failed"]),
+                    )
+            except Exception as exc:
+                logger.warning("Seed vault provisioning failed", network=network, error=str(exc))
 
     async def run_forever(self) -> None:
         logger.info("Discovery worker started", poll_interval=poll_interval_seconds())
@@ -31,6 +62,7 @@ class DiscoveryWorker:
                         logger.info("Discovery scheduler poll complete", **stats)
                 except Exception as exc:
                     logger.exception("Discovery scheduler poll failed", error=str(exc))
+                await self.provision_vaults()
                 poll_counter = max(1, poll_interval_seconds())
             poll_counter -= 1
 

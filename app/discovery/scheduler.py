@@ -18,6 +18,8 @@ from app.discovery.sources.registry import discover_source
 logger = structlog.get_logger()
 
 SEED_POLL_EVERY_HOURS = 24.0
+# Anchor registrations queued per poll and network: each one is an oracle transaction.
+ANCHORS_PER_POLL = 25
 
 CORPUS_NAMESPACE = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 
@@ -100,7 +102,25 @@ class DiscoveryScheduler:
             admitted = self._admit_seed_backlog(import_settings)
             stats["seed_admitted"] = admitted
             stats["jobs_enqueued"] += admitted
+        if not import_settings.paused:
+            stats["anchors_queued"] = self._queue_anchors()
         return stats
+
+    def _queue_anchors(self) -> int:
+        """Register reusable seed works on chain so any platform can repost them by id."""
+        from app.db.oracle_repository import JobRepository
+        from app.network_config import active_networks
+
+        jobs = JobRepository()
+        queued = 0
+        for network in active_networks():
+            for asset_id in self.repo.assets_needing_anchor(network, ANCHORS_PER_POLL):
+                key = f"seed:{asset_id}"
+                if jobs.has_active_job_for_post(network, "anchor_seed_asset", key):
+                    continue
+                jobs.enqueue(network, key, job_type="anchor_seed_asset", payload={"discovery_asset_id": asset_id})
+                queued += 1
+        return queued
 
     def dry_run(self, config_path=None) -> dict[str, dict]:
         """List and rank every enabled seed source without writing anything or downloading media."""
@@ -161,6 +181,7 @@ class DiscoveryScheduler:
             popularity_score=record.get("popularity_score"),
             license=record.get("license"),
             rights_class=record.get("rights_class"),
+            approve_creator=bool(record.get("approve_creator")),
         )
 
     @staticmethod
