@@ -735,6 +735,32 @@ class DiscoveryStore:
                 )
                 return [dict(r) for r in cur.fetchall()]
 
+    def seed_owners(self, network: str, asset_ids: list[str]) -> list[dict]:
+        """Who each seed work is credited to on `network`: its creator's X handle and, once created,
+        the creator's vault. Unknown or malformed ids are left out."""
+        if not asset_ids:
+            return []
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT a.id::text AS discovery_asset_id,
+                           COALESCE(c.primary_x_handle, a.canonical_metadata->>'creator_x_handle') AS x_handle,
+                           c.review_status AS creator_review_status,
+                           b.username AS vault_username,
+                           b.beneficiary_address AS vault_address,
+                           b.claimed = 'true' AS vault_claimed
+                    FROM discovery_assets a
+                    LEFT JOIN creator_candidates c ON c.id = a.creator_candidate_id
+                    LEFT JOIN username_beneficiaries b
+                        ON b.network = %s AND b.identity_hash = c.identity_hash
+                       AND b.provision_tx_digest IS NOT NULL
+                    WHERE a.id::text = ANY(%s)
+                    """,
+                    (network, asset_ids),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
     def assets_needing_anchor(self, network: str, limit: int) -> list[str]:
         """Reusable seed works not yet registered on `network`, most popular first."""
         with get_db_connection() as conn:

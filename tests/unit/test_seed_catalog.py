@@ -31,3 +31,22 @@ def test_import_settings_have_bounds_for_every_editable_field():
     assert set(DiscoveryStore.IMPORT_SETTINGS) == {
         "ramp_start", "ramp_per_day", "total_target", "max_failure_rate", "paused",
     }
+
+
+def test_owners_route_trims_ids_and_caps_the_batch(monkeypatch):
+    import asyncio
+
+    from app.api.rest import seed_catalog
+
+    seen = {}
+
+    def fake_owners(self, network, asset_ids):
+        seen["network"], seen["ids"] = network, asset_ids
+        return [{"discovery_asset_id": asset_ids[0], "x_handle": "ann", "vault_username": "x_ann", "vault_claimed": False}]
+
+    monkeypatch.setattr(DiscoveryStore, "seed_owners", fake_owners)
+    ids = ",".join([" a ", "", "b"] + [f"id{i}" for i in range(300)])
+    result = asyncio.run(seed_catalog.list_owners(ids=ids, network="testnet"))
+    assert seen["ids"][:2] == ["a", "b"]
+    assert len(seen["ids"]) == seed_catalog.MAX_OWNER_IDS
+    assert result["owners"][0]["vault_username"] == "x_ann"

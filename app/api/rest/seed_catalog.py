@@ -68,6 +68,22 @@ async def list_catalog(
     return {"items": [catalog_item(r) for r in rows], "next_cursor": next_cursor}
 
 
+MAX_OWNER_IDS = 200
+
+
+@router.get("/owners")
+async def list_owners(
+    ids: str = Query(..., description="Comma-separated discovery_asset_id values"),
+    network: str | None = Query(default=None),
+):
+    """Who each work is credited to: the creator's X handle and their vault, once created."""
+    from app.api.rest.routes import _network_param
+
+    wanted = [i.strip() for i in ids.split(",") if i.strip()][:MAX_OWNER_IDS]
+    rows = DiscoveryStore().seed_owners(_network_param(network), wanted)
+    return {"owners": rows}
+
+
 @router.get("/stats")
 async def registry_stats(network: str | None = Query(default=None)):
     """Public registry totals: works fingerprinted, registered on chain, and creator vaults."""
