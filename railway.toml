@@ -9,12 +9,12 @@ healthcheckTimeout = 120
 restartPolicyType = "on_failure"
 restartPolicyMaxRetries = 3
 
-# The API also runs the chain sync and oracle workers (POC_RUN_WORKERS_IN_API below).
+# The API also runs the chain sync, oracle and discovery workers (POC_RUN_WORKERS_IN_API below).
 # Keep this service at one replica. To split them out instead, set it to "false" and add
 # services running python scripts/run_grpc_sync.py and python scripts/run_oracle_worker.py.
 
 [variables]
-# grpc-sync + oracle-worker run inside the API by default on Railway (see app/workers/in_process.py)
+# grpc-sync, oracle-worker and discovery-worker run inside the API on Railway (app/workers/in_process.py)
 POC_RUN_WORKERS_IN_API = "true"
 POC_SYNC_MODE = "grpc"
 

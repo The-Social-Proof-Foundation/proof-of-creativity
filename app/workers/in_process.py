@@ -1,4 +1,4 @@
-"""Run the chain sync and oracle workers inside the API process.
+"""Run the chain sync, oracle and discovery workers inside the API process.
 
 For single-service deploys (Railway) where only the API is started. Each worker
 gets its own thread and event loop: the oracle worker does CPU-heavy media
@@ -62,6 +62,12 @@ async def _run_oracle() -> None:
     await run_oracle_workers(active_networks())
 
 
+async def _run_discovery() -> None:
+    from app.workers.discovery_worker import run_discovery_worker
+
+    await run_discovery_worker()
+
+
 def _supervise(name: str, main: Callable[[], Awaitable[None]]) -> None:
     while True:
         try:
@@ -78,7 +84,13 @@ def start_workers_in_api() -> bool:
     if _started or not workers_in_api_enabled():
         return False
     _started = True
-    for name, main in (("grpc-sync", _run_sync), ("oracle-worker", _run_oracle)):
+    # The discovery worker fingerprints seed works, queues their on-chain registration and creates
+    # creator vaults; without it the seed catalog stays empty.
+    for name, main in (
+        ("grpc-sync", _run_sync),
+        ("oracle-worker", _run_oracle),
+        ("discovery-worker", _run_discovery),
+    ):
         threading.Thread(target=_supervise, args=(name, main), name=f"poc-{name}", daemon=True).start()
-    logger.info("Started sync and oracle workers inside the API process")
+    logger.info("Started sync, oracle and discovery workers inside the API process")
     return True
