@@ -27,7 +27,8 @@ from app.discovery.sources.config_loader import SourceConfig
 
 logger = structlog.get_logger()
 
-USER_AGENT = "proof-of-creativity-seed/1.0"
+# Wikimedia asks API clients to identify themselves with a project URL.
+USER_AGENT = "MySocial-ProofOfCreativity-Seed/1.0 (https://mysocial.network)"
 HTTP_TIMEOUT = 30.0
 DEFAULT_CANDIDATES = 200
 DEFAULT_TOP_FRACTION = 0.15
@@ -48,8 +49,55 @@ _ARCHIVE_FORMATS = {
 }
 
 
-def _client() -> httpx.Client:
-    return httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True, headers={"User-Agent": USER_AGENT})
+# Minimum seconds between requests to one host. Anonymous Openverse allows a burst of about five
+# requests a minute; Wikimedia and the Internet Archive ask clients not to hammer them.
+HOST_MIN_INTERVAL = {"api.openverse.org": 13.0, "commons.wikimedia.org": 1.0, "archive.org": 1.0}
+MAX_RETRIES = 3
+MAX_RETRY_WAIT = 120.0
+
+
+class PoliteClient:
+    """httpx client that paces requests per host and retries 429/503, honoring Retry-After."""
+
+    def __init__(self, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
+        self._http = httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True, headers={"User-Agent": USER_AGENT})
+        self._sleep = sleep
+        self._clock = clock
+        self._last: dict[str, float] = {}
+
+    def __enter__(self) -> "PoliteClient":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._http.close()
+
+    def _pace(self, host: str) -> None:
+        gap = HOST_MIN_INTERVAL.get(host, 0.0)
+        last = self._last.get(host)
+        if last is not None and gap:
+            wait = gap - (self._clock() - last)
+            if wait > 0:
+                self._sleep(wait)
+        self._last[host] = self._clock()
+
+    def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        host = httpx.URL(url).host
+        for attempt in range(MAX_RETRIES + 1):
+            self._pace(host)
+            resp = self._http.get(url, **kwargs)
+            if resp.status_code not in (429, 503) or attempt == MAX_RETRIES:
+                return resp
+            try:
+                wait = float(resp.headers.get("retry-after", ""))
+            except ValueError:
+                wait = 15.0 * (attempt + 1)
+            logger.info("Seed source rate limited; waiting", host=host, wait_seconds=wait)
+            self._sleep(min(MAX_RETRY_WAIT, max(1.0, wait)))
+        return resp
+
+
+def _client() -> PoliteClient:
+    return PoliteClient()
 
 
 def source_settings(source: SourceConfig) -> dict[str, Any]:
@@ -391,6 +439,10 @@ ADAPTERS: dict[str, tuple[Fetcher, Callable[[list[dict]], list[dict]] | None]] =
 }
 
 
+class SeedSourceUnavailable(Exception):
+    """The source refused or failed this poll; try it again later instead of next cycle."""
+
+
 def discover_open_media(source: SourceConfig) -> list[dict]:
     adapter = ADAPTERS.get(source.adapter_type)
     if adapter is None or not source.enabled:
@@ -400,7 +452,7 @@ def discover_open_media(source: SourceConfig) -> list[dict]:
         candidates = fetch(source)
     except httpx.HTTPError as exc:
         logger.warning("Seed source fetch failed", source_id=source.id, error=str(exc))
-        return []
+        raise SeedSourceUnavailable(str(exc)) from exc
     fraction = float(source_settings(source).get("top_fraction") or DEFAULT_TOP_FRACTION)
     kept = select_top(candidates, fraction)
     logger.info("Seed source ranked", source_id=source.id, candidates=len(candidates), kept=len(kept))

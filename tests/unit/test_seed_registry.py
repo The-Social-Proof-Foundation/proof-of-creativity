@@ -240,3 +240,54 @@ def test_a_source_linked_creator_is_approved_only_when_the_source_is():
     unlinked = {"url": "https://a/2.jpg", "license": "cc0", "creator": "Ann"}
     record = open_media.parse_openverse_results(auto, "images", [unlinked], offset=0, total=1)[0]
     assert record["creator_x_handle"] is None and record["approve_creator"] is False
+
+
+# --- Rate limits -------------------------------------------------------------------------------
+
+
+def _polite(responses):
+    sleeps: list[float] = []
+    now = {"t": 0.0}
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now["t"] += seconds
+
+    client = open_media.PoliteClient(sleep=sleep, clock=lambda: now["t"])
+    queue = list(responses)
+    client._http = httpx.Client(transport=httpx.MockTransport(lambda request: queue.pop(0)))
+    return client, sleeps
+
+
+def test_rate_limited_requests_wait_and_retry():
+    client, sleeps = _polite([httpx.Response(429, headers={"retry-after": "7"}), httpx.Response(200, json={})])
+    assert client.get("https://commons.wikimedia.org/w/api.php").status_code == 200
+    assert 7.0 in sleeps
+
+
+def test_requests_to_one_host_are_paced():
+    client, sleeps = _polite([httpx.Response(200, json={}), httpx.Response(200, json={})])
+    client.get("https://api.openverse.org/v1/images/")
+    client.get("https://api.openverse.org/v1/images/")
+    assert sleeps == [open_media.HOST_MIN_INTERVAL["api.openverse.org"]]
+
+
+def test_a_failed_source_is_retried_within_the_hour_not_next_cycle():
+    repo = MagicMock()
+    repo.seed_import_settings.return_value = {
+        "paused": False, "ramp_start": 0, "ramp_per_day": 0, "total_target": 0, "max_failure_rate": 1.0,
+    }
+    repo.source_state.return_value = {"enabled": True, "trust_score": 0.8, "last_polled_at": None}
+    repo.assets_needing_anchor.return_value = []
+    repo.seed_ramp_snapshot.return_value = _snapshot()
+    repo.seed_backlog.return_value = []
+    scheduler = _scheduler(repo)
+    scheduler._failed_at = {}
+    source = SourceConfig(id="ov", adapter_type="openverse", raw={"config": {}})
+    with patch("app.discovery.scheduler.load_sources_config", return_value=[source]), patch(
+        "app.discovery.scheduler.discover_source", side_effect=open_media.SeedSourceUnavailable("429")
+    ), patch("app.network_config.active_networks", return_value=[]):
+        stats = scheduler.poll_once()
+    assert stats["sources_failed"] == 1
+    repo.touch_source_polled.assert_not_called()
+    assert "ov" in scheduler._failed_at

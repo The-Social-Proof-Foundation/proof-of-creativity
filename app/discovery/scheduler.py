@@ -12,12 +12,18 @@ import structlog
 from app.discovery.seed_ramp import SeedRampSettings, seed_allowance
 from app.discovery.store import DiscoveryStore
 from app.discovery.sources.config_loader import SourceConfig, default_sources_config_path, load_sources_config
-from app.discovery.sources.open_media import ADAPTERS as OPEN_MEDIA_ADAPTERS, source_settings
+from app.discovery.sources.open_media import (
+    ADAPTERS as OPEN_MEDIA_ADAPTERS,
+    SeedSourceUnavailable,
+    source_settings,
+)
 from app.discovery.sources.registry import discover_source
 
 logger = structlog.get_logger()
 
 SEED_POLL_EVERY_HOURS = 24.0
+# A source that failed (rate limit, outage) is tried again after this, not a full cycle later.
+SOURCE_RETRY_AFTER = timedelta(hours=1)
 # Anchor registrations queued per poll and network: each one is an oracle transaction.
 ANCHORS_PER_POLL = 25
 
@@ -47,6 +53,7 @@ def _source_uuid(source_id: str) -> str:
 class DiscoveryScheduler:
     def __init__(self) -> None:
         self.repo = DiscoveryStore()
+        self._failed_at: dict[str, datetime] = {}
 
     def poll_once(self, config_path=None) -> dict[str, int]:
         stats = {"sources": 0, "records": 0, "assets_new": 0, "jobs_enqueued": 0, "seed_admitted": 0}
@@ -78,9 +85,18 @@ class DiscoveryScheduler:
                     or not self._due(source, state.get("last_polled_at"))
                 ):
                     continue
+                failed_at = self._failed_at.get(source.id)
+                if failed_at and datetime.now(timezone.utc) - failed_at < SOURCE_RETRY_AFTER:
+                    continue
                 source = replace(source, trust_score=trust)
+            try:
+                records = discover_source(source)
+            except SeedSourceUnavailable:
+                self._failed_at[source.id] = datetime.now(timezone.utc)
+                stats["sources_failed"] = stats.get("sources_failed", 0) + 1
+                continue
+            self._failed_at.pop(source.id, None)
             self.repo.touch_source_polled(source_pk)
-            records = discover_source(source)
             if seed:
                 records = records[: self._room_left(source, source_pk, state.get("max_assets_override"))]
             stats["records"] += len(records)
