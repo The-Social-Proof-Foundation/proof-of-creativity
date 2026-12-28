@@ -53,24 +53,29 @@ class DiscoveryWorker:
 
     async def run_forever(self) -> None:
         logger.info("Discovery worker started", poll_interval=poll_interval_seconds())
-        poll_counter = 0
-        while True:
-            if poll_counter <= 0:
-                try:
-                    stats = self.scheduler.poll_once()
-                    if stats["sources"]:
-                        logger.info("Discovery scheduler poll complete", **stats)
-                except Exception as exc:
-                    logger.exception("Discovery scheduler poll failed", error=str(exc))
-                await self.provision_vaults()
-                poll_counter = max(1, poll_interval_seconds())
-            poll_counter -= 1
+        # Listing sources is slow (paced to stay under their rate limits), so it runs on its own
+        # and fingerprinting never waits for it.
+        poller = asyncio.create_task(self._poll_forever())
+        try:
+            while True:
+                job = self.repo.claim_next_embed_job()
+                if not job:
+                    await asyncio.sleep(1.0)
+                    continue
+                await self._process_job(job)
+        finally:
+            poller.cancel()
 
-            job = self.repo.claim_next_embed_job()
-            if not job:
-                await asyncio.sleep(1.0)
-                continue
-            await self._process_job(job)
+    async def _poll_forever(self) -> None:
+        while True:
+            try:
+                stats = await asyncio.to_thread(self.scheduler.poll_once)
+                if stats["sources"]:
+                    logger.info("Discovery scheduler poll complete", **stats)
+            except Exception as exc:
+                logger.exception("Discovery scheduler poll failed", error=str(exc))
+            await self.provision_vaults()
+            await asyncio.sleep(max(1, poll_interval_seconds()))
 
     async def _process_job(self, job: dict) -> None:
         job_id = str(job["id"])
