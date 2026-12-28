@@ -283,6 +283,22 @@ class JobRepository:
                 conn.commit()
                 return dict(row) if row else None
 
+    def release_interrupted(self, network: str) -> int:
+        """Return jobs a previous process was running when it stopped (e.g. a redeploy) to the queue."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE oracle_jobs
+                    SET status = 'pending', attempts = GREATEST(attempts - 1, 0), updated_at = NOW()
+                    WHERE network = %s AND status = 'processing'
+                    """,
+                    (network,),
+                )
+                count = cur.rowcount
+                conn.commit()
+                return count
+
     def requeue(
         self,
         job_id: str,

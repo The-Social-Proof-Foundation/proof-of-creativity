@@ -246,6 +246,9 @@ class OracleWorker:
         sem = asyncio.Semaphore(self.settings.oracle_worker_concurrency)
         # HLS playback URLs used to be downloaded as bare playlists, which failed with this
         # error; media_fetcher now remuxes them, so give those jobs another run.
+        released = self.jobs.release_interrupted(self.network)
+        if released:
+            logger.warning("Requeued oracle jobs interrupted by a restart", network=self.network, count=released)
         requeued = self.jobs.requeue_failed_matching(self.network, "No video stream found in file")
         if requeued:
             logger.warning("Requeued jobs that failed on HLS playlists", network=self.network, count=requeued)

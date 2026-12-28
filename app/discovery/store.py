@@ -395,6 +395,21 @@ class DiscoveryStore:
                 conn.commit()
                 return dict(row) if row else None
 
+    def release_interrupted_jobs(self) -> int:
+        """Return embed jobs a previous process was running when it stopped to the queue."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE discovery_jobs
+                    SET status = 'pending', attempts = GREATEST(attempts - 1, 0), updated_at = NOW()
+                    WHERE status = 'processing'
+                    """
+                )
+                count = cur.rowcount
+                conn.commit()
+                return count
+
     def complete_job(self, job_id: str, *, status: str, error: str | None = None) -> None:
         with get_db_connection() as conn:
             with conn.cursor() as cur:

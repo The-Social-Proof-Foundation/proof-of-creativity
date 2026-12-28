@@ -637,7 +637,9 @@ class MySocialClient:
 
         if "error" in result:
             error_msg = result.get("error", {})
-            logger.error("❌ PROOF_OF_CREATIVITY TRANSACTION REJECTED BY RPC", error=json.dumps(error_msg, indent=2))
+            # Concurrent jobs share the oracle's gas coin; _submit_with_gas_retry resends these.
+            log = logger.debug if "not available for consumption" in str(error_msg) else logger.error
+            log("❌ PROOF_OF_CREATIVITY TRANSACTION REJECTED BY RPC", error=json.dumps(error_msg, indent=2))
             raise RuntimeError(str(error_msg))
 
         tx_result = result.get("result", {})

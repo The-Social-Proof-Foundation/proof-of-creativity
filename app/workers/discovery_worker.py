@@ -53,6 +53,10 @@ class DiscoveryWorker:
 
     async def run_forever(self) -> None:
         logger.info("Discovery worker started", poll_interval=poll_interval_seconds())
+        # One worker runs per deployment, so anything still 'processing' was cut off by a restart.
+        released = self.repo.release_interrupted_jobs()
+        if released:
+            logger.warning("Requeued embed jobs interrupted by a restart", count=released)
         # Listing sources is slow (paced to stay under their rate limits), so it runs on its own
         # and fingerprinting never waits for it.
         poller = asyncio.create_task(self._poll_forever())
