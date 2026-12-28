@@ -66,3 +66,11 @@ async def list_catalog(
         last = rows[-1]
         next_cursor = f"{last['updated_at'].isoformat()}|{last['discovery_asset_id']}"
     return {"items": [catalog_item(r) for r in rows], "next_cursor": next_cursor}
+
+
+@router.get("/stats")
+async def registry_stats(network: str | None = Query(default=None)):
+    """Public registry totals: works fingerprinted, registered on chain, and creator vaults."""
+    from app.api.rest.routes import _network_param
+
+    return DiscoveryStore().seed_registry_counts(_network_param(network))
