@@ -291,3 +291,26 @@ def test_a_failed_source_is_retried_within_the_hour_not_next_cycle():
     assert stats["sources_failed"] == 1
     repo.touch_source_polled.assert_not_called()
     assert "ov" in scheduler._failed_at
+
+
+# --- Short videos only -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw,seconds",
+    [("00:05:32", 332), ("5:32", 332), ("332", 332), ("332 seconds", 332), ("5 min", 300), (["0:45"], 45), ("", None), (None, None)],
+)
+def test_archive_runtime_parsing(raw, seconds):
+    assert open_media.parse_runtime_seconds(raw) == seconds
+
+
+def test_long_archive_videos_are_not_listed():
+    source = SourceConfig(id="ia", adapter_type="internet_archive", raw={"config": {}})
+    docs = [
+        {"identifier": "short", "mediatype": "movies", "runtime": "0:02:10"},
+        {"identifier": "long", "mediatype": "movies", "runtime": "00:10:40"},
+        {"identifier": "unknown", "mediatype": "movies"},
+        {"identifier": "album", "mediatype": "audio", "runtime": "45:00"},
+    ]
+    kept = {r["metadata"]["archive_identifier"] for r in open_media.parse_archive_docs(source, docs)}
+    assert kept == {"short", "unknown", "album"}

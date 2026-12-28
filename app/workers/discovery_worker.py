@@ -7,7 +7,7 @@ import asyncio
 import structlog
 from fastapi import HTTPException
 
-from app.discovery.embedding_service import embed_discovered_asset
+from app.discovery.embedding_service import SeedVideoTooLong, embed_discovered_asset
 from app.discovery.lifecycle import LifecycleEvent
 from app.discovery.store import DiscoveryStore
 from app.discovery.scheduler import DiscoveryScheduler, poll_interval_seconds
@@ -122,6 +122,10 @@ class DiscoveryWorker:
                 media_id=result.media_id,
                 work_confidence=result.work_confidence,
             )
+        except SeedVideoTooLong as exc:
+            logger.info("Seed video too long; excluded", job_id=job_id, asset_id=asset_id, reason=str(exc))
+            self.repo.transition_asset(asset_id, LifecycleEvent.EXCLUDE)
+            self.repo.complete_job(job_id, status="cancelled", error=str(exc))
         except HTTPException as exc:
             logger.warning(
                 "Discovery embed job failed (client error)",

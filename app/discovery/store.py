@@ -520,19 +520,29 @@ class DiscoveryStore:
                 )
 
     def seed_backlog(self, limit: int) -> list[dict]:
-        """Approved seed assets not yet sent to embedding, most popular first across all sources."""
+        """Approved seed assets not yet sent to embedding: each source's most popular in turn, and
+        within a turn pictures, then audio, then video. Sources measure popularity on different
+        scales (Archive downloads vs. Openverse rank), so one global sort would let a single
+        source, and its slow long films, take every slot."""
         if limit <= 0:
             return []
         with get_db_connection() as conn:
             with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
                 cur.execute(
                     """
-                    SELECT id::text, priority_score
-                    FROM discovery_assets
-                    WHERE rights_class IS NOT NULL
-                      AND review_status = 'approved'
-                      AND lifecycle_state IN ('discovered', 'normalized')
-                    ORDER BY popularity_score DESC NULLS LAST, discovered_at
+                    SELECT id, priority_score FROM (
+                        SELECT id::text AS id, priority_score, media_type,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY source_id
+                                   ORDER BY popularity_score DESC NULLS LAST, discovered_at
+                               ) AS turn
+                        FROM discovery_assets
+                        WHERE rights_class IS NOT NULL
+                          AND review_status = 'approved'
+                          AND lifecycle_state IN ('discovered', 'normalized')
+                    ) backlog
+                    ORDER BY turn,
+                             CASE media_type WHEN 'image' THEN 0 WHEN 'audio' THEN 1 ELSE 2 END
                     LIMIT %s
                     """,
                     (limit,),

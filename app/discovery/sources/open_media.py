@@ -31,6 +31,8 @@ logger = structlog.get_logger()
 USER_AGENT = "MySocial-ProofOfCreativity-Seed/1.0 (https://mysocial.network)"
 HTTP_TIMEOUT = 30.0
 DEFAULT_CANDIDATES = 200
+# Reposts are clips of at most 24 s; longer seed videos only cost fingerprinting time.
+SEED_MAX_VIDEO_SECONDS = 180
 DEFAULT_TOP_FRACTION = 0.15
 
 OPEN_LICENSES = frozenset({"cc0", "pdm", "by", "by-sa"})
@@ -347,12 +349,39 @@ def fetch_wikimedia_commons(source: SourceConfig) -> list[dict]:
 # --- Internet Archive (public domain collections and Vine uploads) ---------------------------
 
 
+def parse_runtime_seconds(raw: Any) -> float | None:
+    """Archive `runtime`: '00:05:32', '5:32', '332', '332 seconds' or '5 min'; None if unknown."""
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    text = str(raw or "").strip().lower()
+    if not text:
+        return None
+    if ":" in text:
+        try:
+            seconds = 0.0
+            for part in text.split(":"):
+                seconds = seconds * 60 + float(part)
+            return seconds
+        except ValueError:
+            return None
+    match = re.match(r"([\d.]+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)?\b", text)
+    if not match:
+        return None
+    value = float(match.group(1))
+    return value * 60 if (match.group(2) or "").startswith("m") else value
+
+
 def parse_archive_docs(source: SourceConfig, docs: list[dict]) -> list[dict]:
-    """Popularity is download count. The playable file is found later, only for kept items."""
+    """Popularity is download count. The playable file is found later, only for kept items.
+    Videos listed as longer than `max_video_seconds` are dropped."""
+    limit = float(source_settings(source).get("max_video_seconds") or SEED_MAX_VIDEO_SECONDS)
     records = []
     for doc in docs:
         identifier = doc.get("identifier")
         if not identifier:
+            continue
+        runtime = parse_runtime_seconds(doc.get("runtime"))
+        if str(doc.get("mediatype") or "movies") != "audio" and runtime is not None and runtime > limit:
             continue
         mediatype = str(doc.get("mediatype") or "movies")
         creator = doc.get("creator")
@@ -398,7 +427,7 @@ def fetch_internet_archive(source: SourceConfig) -> list[dict]:
             ARCHIVE_SEARCH_URL,
             params={
                 "q": query,
-                "fl[]": ["identifier", "title", "creator", "downloads", "licenseurl", "mediatype"],
+                "fl[]": ["identifier", "title", "creator", "downloads", "licenseurl", "mediatype", "runtime"],
                 "sort[]": "downloads desc",
                 "rows": want,
                 "output": "json",

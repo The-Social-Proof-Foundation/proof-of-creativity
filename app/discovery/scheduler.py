@@ -22,6 +22,7 @@ from app.discovery.sources.registry import discover_source
 logger = structlog.get_logger()
 
 SEED_POLL_EVERY_HOURS = 24.0
+SEED_EMBED_PRIORITY = 500
 # A source that failed (rate limit, outage) is tried again after this, not a full cycle later.
 SOURCE_RETRY_AFTER = timedelta(hours=1)
 # Anchor registrations queued per poll and network: each one is an oracle transaction.
@@ -164,8 +165,9 @@ class DiscoveryScheduler:
             datetime.now(timezone.utc),
         )
         admitted = 0
+        # One priority for every seed job: the worker then takes them in admission order.
         for asset in self.repo.seed_backlog(allowance):
-            if self.repo.enqueue_embed_job(asset["id"], priority_score=int(asset.get("priority_score") or 0)):
+            if self.repo.enqueue_embed_job(asset["id"], priority_score=SEED_EMBED_PRIORITY):
                 admitted += 1
         return admitted
 

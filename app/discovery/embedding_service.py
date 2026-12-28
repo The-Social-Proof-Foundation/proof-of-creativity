@@ -44,6 +44,26 @@ class EmbedResult:
     duplicate_score: float | None = None
 
 
+class SeedVideoTooLong(Exception):
+    """A seed video is longer than reposts need; it is excluded rather than fingerprinted."""
+
+
+def media_duration_seconds(path: str) -> float | None:
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout.strip()
+        return float(out) if out else None
+    except (subprocess.SubprocessError, ValueError, OSError):
+        return None
+
+
 def duplicate_threshold() -> float:
     return float(os.getenv("SEED_DUPLICATE_THRESHOLD", "0.97"))
 
@@ -172,6 +192,12 @@ async def embed_discovered_asset(
             detail=f"failed to download media from {external_source_url}: {exc}",
         ) from exc
     try:
+        if slice_test and code == MEDIA_TYPE_VIDEO:
+            from app.discovery.sources.open_media import SEED_MAX_VIDEO_SECONDS
+
+            duration = await asyncio.to_thread(media_duration_seconds, path)
+            if duration is not None and duration > SEED_MAX_VIDEO_SECONDS:
+                raise SeedVideoTooLong(f"{duration:.0f}s is longer than {SEED_MAX_VIDEO_SECONDS}s")
         set_active_embedding_context(ctx)
         matches = []
         try:
