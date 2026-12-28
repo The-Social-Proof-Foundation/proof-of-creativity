@@ -536,7 +536,8 @@ class DiscoveryStore:
 
     def seed_backlog(self, limit: int) -> list[dict]:
         """Approved seed assets not yet sent to embedding: each source's most popular in turn, and
-        within a turn pictures, then audio, then video. Sources measure popularity on different
+        within a turn video, then pictures, then audio: video is what reposting platforms need most
+        and the slowest to fingerprint, so it starts first. Sources measure popularity on different
         scales (Archive downloads vs. Openverse rank), so one global sort would let a single
         source, and its slow long films, take every slot."""
         if limit <= 0:
@@ -557,7 +558,7 @@ class DiscoveryStore:
                           AND lifecycle_state IN ('discovered', 'normalized')
                     ) backlog
                     ORDER BY turn,
-                             CASE media_type WHEN 'image' THEN 0 WHEN 'audio' THEN 1 ELSE 2 END
+                             CASE media_type WHEN 'video' THEN 0 WHEN 'image' THEN 1 ELSE 2 END
                     LIMIT %s
                     """,
                     (limit,),

@@ -284,13 +284,17 @@ def _commons_meta(extmetadata: dict, key: str) -> str | None:
 
 
 def parse_commons_pages(source: SourceConfig, pages: dict) -> list[dict]:
-    """Popularity is how many wiki pages, across all languages, use the file."""
+    """Popularity is how many wiki pages, across all languages, use the file. Videos longer than
+    `max_video_seconds`, or of unknown length, are dropped."""
+    limit = float(source_settings(source).get("max_video_seconds") or SEED_MAX_VIDEO_SECONDS)
     records = []
     for page in pages.values():
         info = (page.get("imageinfo") or [{}])[0]
         url = info.get("url")
         mime = str(info.get("mime") or "")
         if not url or not mime.split("/", 1)[0] in ("image", "audio", "video"):
+            continue
+        if mime.startswith("video/") and not 0 < float(info.get("duration") or 0) <= limit:
             continue
         ext = info.get("extmetadata") or {}
         license_code = normalize_license(_commons_meta(ext, "LicenseShortName") or _commons_meta(ext, "LicenseUrl"))
@@ -325,7 +329,8 @@ def fetch_wikimedia_commons(source: SourceConfig) -> list[dict]:
         "gcmtype": "file",
         "gcmlimit": COMMONS_BATCH,
         "prop": "imageinfo|globalusage",
-        "iiprop": "url|mime|extmetadata",
+        # `size` also carries `duration` for audio and video files.
+        "iiprop": "url|mime|size|extmetadata",
         "gulimit": "max",
     }
     pages: dict[str, dict] = {}
@@ -402,6 +407,8 @@ def parse_archive_docs(source: SourceConfig, docs: list[dict]) -> list[dict]:
                 extra={"archive_identifier": identifier, "archive_mediatype": mediatype},
             )
         )
+        # Search results often omit `runtime`; the chosen file's length is checked at resolve.
+        records[-1]["max_video_seconds"] = limit
     return records
 
 
@@ -413,6 +420,15 @@ def pick_archive_file(files: list[dict], mediatype: str) -> str | None:
             if str(f.get("format") or "").strip().lower() == fmt and f.get("name"):
                 return str(f["name"])
     return None
+
+
+def _archive_file_fits(files: list[dict], name: str, limit: float) -> bool:
+    """The picked video file is known to be at most `limit` seconds long."""
+    for f in files:
+        if f.get("name") == name:
+            seconds = parse_runtime_seconds(f.get("length"))
+            return seconds is not None and 0 < seconds <= limit
+    return False
 
 
 def fetch_internet_archive(source: SourceConfig) -> list[dict]:
@@ -453,6 +469,10 @@ def resolve_internet_archive(records: list[dict]) -> list[dict]:
                 logger.warning("Internet Archive metadata lookup failed", identifier=identifier, error=str(exc))
                 continue
             if not name:
+                continue
+            if meta.get("archive_mediatype", "movies") != "audio" and not _archive_file_fits(
+                resp.json().get("files") or [], name, record.get("max_video_seconds") or SEED_MAX_VIDEO_SECONDS
+            ):
                 continue
             record["external_source_url"] = ARCHIVE_DOWNLOAD_URL.format(identifier=identifier, name=name)
             resolved.append(record)

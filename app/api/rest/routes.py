@@ -42,6 +42,7 @@ from app.services.rights_resolution import (
     RightsResolutionError,
     commitment_for_resolution,
     resolve_rights_target,
+    resolve_x_handle_target,
 )
 from app.services.media_asset_rights_governance_submission import (
     build_finalize_media_asset_rights_governance_move_call,
@@ -814,6 +815,19 @@ def _resolve_rights_bundle(network: str, claims: list[dict], usage_grants: list[
     except RightsResolutionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return resolved, commitment
+
+
+@router.get("/disputes/media-asset-rights/x-target")
+async def media_asset_rights_x_target(
+    handle: str = Query(..., description="X handle, with or without @"),
+    network: str | None = Query(default=None),
+):
+    """Where a dispute naming an X account sends the rights: its vault, existing or not yet made."""
+    net = _network_param(network)
+    try:
+        return {"network": net, **resolve_x_handle_target(net, handle)}
+    except RightsResolutionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/disputes/media-asset-rights/prepare")

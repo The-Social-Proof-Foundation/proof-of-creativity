@@ -6,6 +6,7 @@ kind 0. Claimants are not rewritten after this. Implement recomputes the same ha
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -24,6 +25,7 @@ from app.services.poc_chain_helpers import (
     fetch_username_beneficiary_by_username,
     fetch_vault_beneficiary,
     get_network_profile,
+    resolve_username_beneficiary_shard_id,
 )
 
 TARGET_KIND_WALLET = 0
@@ -32,6 +34,7 @@ TARGET_KIND_ONCHAIN_USERNAME = 2
 TARGET_KIND_OFFCHAIN = 3
 
 _USERNAME_RE = re.compile(r"^[a-z0-9_.]+$")
+_X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 
 
 class RightsResolutionError(ValueError):
@@ -187,6 +190,62 @@ def resolve_rights_target(
         )
 
     raise RightsResolutionError(f"unknown rights target kind {kind}")
+
+
+def resolve_x_handle_target(network: str, handle: str) -> dict[str, Any]:
+    """The kind 3 target for an X handle, before any claims exist.
+
+    The disputer's client builds its claims for `beneficiary_address` and calls `submit_function`
+    with the object ids returned here. `beneficiary_id` is set when the handle already has a vault.
+    """
+    bare = handle.strip().lstrip("@")
+    if not _X_HANDLE_RE.fullmatch(bare):
+        raise RightsResolutionError("X handles are 1-15 letters, numbers, or underscores")
+    canonical = canonical_registry_username(bare)
+    hash_hex = "0x" + canonical.encode("utf-8").hex()
+    chain = get_network_profile(network)
+    existing = fetch_username_beneficiary_by_identity(
+        chain, hash_hex, identity_source=IDENTITY_SOURCE_X
+    )
+    if existing and existing.get("beneficiaryAddress") and existing.get("username"):
+        username = str(existing["username"])
+        resolved = _bundle_target(
+            target_kind=TARGET_KIND_OFFCHAIN,
+            beneficiary_address=_normalize_object_id(str(existing["beneficiaryAddress"])),
+            username=username,
+            identity_source=IDENTITY_SOURCE_X,
+            identity_hash=hash_hex,
+            submit_function="submit_media_asset_rights_dispute_for_offchain_identity_from_parts",
+        )
+        beneficiary_id = _normalize_object_id(str(existing["beneficiaryId"]))
+    else:
+        username = namespaced_offchain_username(canonical)
+        if not fetch_username_availability(chain, username):
+            raise RightsResolutionError(f"@{bare} can't be used: {username} is reserved or taken")
+        resolved = _bundle_target(
+            target_kind=TARGET_KIND_OFFCHAIN,
+            beneficiary_address=_normalize_object_id(
+                identity_beneficiary_address(hash_hex, identity_source=IDENTITY_SOURCE_X)
+            ),
+            username=username,
+            identity_source=IDENTITY_SOURCE_X,
+            identity_hash=hash_hex,
+            submit_function="submit_media_asset_rights_dispute_for_new_offchain_identity_from_parts",
+        )
+        beneficiary_id = None
+    directory_id = (chain.objects or {}).get("username_beneficiary_directory") or os.environ.get(
+        "MYSO_POC_USERNAME_BENEFICIARY_DIRECTORY_ID", ""
+    )
+    if not directory_id:
+        raise RightsResolutionError("username beneficiary directory is not configured")
+    shard_id = resolve_username_beneficiary_shard_id(chain, username, directory_id=directory_id)
+    return {
+        **resolved,
+        "handle": canonical,
+        "beneficiary_id": beneficiary_id,
+        "directory_id": _normalize_object_id(str(directory_id)),
+        "shard_id": _normalize_object_id(str(shard_id)),
+    }
 
 
 def commitment_for_resolution(

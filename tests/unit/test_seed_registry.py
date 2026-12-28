@@ -314,3 +314,57 @@ def test_long_archive_videos_are_not_listed():
     ]
     kept = {r["metadata"]["archive_identifier"] for r in open_media.parse_archive_docs(source, docs)}
     assert kept == {"short", "unknown", "album"}
+
+
+def test_commons_videos_must_be_short_and_have_a_length():
+    source = SourceConfig(id="cv", adapter_type="wikimedia_commons", raw={"config": {"max_video_seconds": 90}})
+    def page(name, mime, duration=None):
+        info = {"url": f"https://upload/{name}", "mime": mime}
+        if duration is not None:
+            info["duration"] = duration
+        return {"title": f"File:{name}", "imageinfo": [info]}
+    pages = {
+        "1": page("short.webm", "video/webm", 42.5),
+        "2": page("long.webm", "video/webm", 600),
+        "3": page("unknown.webm", "video/webm"),
+        "4": page("photo.jpg", "image/jpeg"),
+    }
+    kept = {r["title"] for r in open_media.parse_commons_pages(source, pages)}
+    assert kept == {"short.webm", "photo.jpg"}
+
+
+def test_archive_video_is_kept_only_when_its_file_is_short(monkeypatch):
+    files = {
+        "short": [{"name": "s.mp4", "format": "h.264", "length": "75.3"}],
+        "long": [{"name": "l.mp4", "format": "h.264", "length": "00:10:40"}],
+        "unknown": [{"name": "u.mp4", "format": "h.264"}],
+    }
+
+    class Resp:
+        def __init__(self, ident):
+            self.ident = ident
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"files": files[self.ident]}
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def get(self, url):
+            return Resp(url.rstrip("/").split("/")[-1])
+
+    monkeypatch.setattr(open_media, "_client", lambda: Client())
+    monkeypatch.setattr(open_media, "ARCHIVE_METADATA_URL", "https://archive.test/metadata/{identifier}")
+    source = SourceConfig(id="ia", adapter_type="internet_archive", raw={"config": {"max_video_seconds": 120}})
+    records = open_media.parse_archive_docs(
+        source, [{"identifier": i, "mediatype": "movies"} for i in ("short", "long", "unknown")]
+    )
+    kept = {r["metadata"]["archive_identifier"] for r in open_media.resolve_internet_archive(records)}
+    assert kept == {"short"}

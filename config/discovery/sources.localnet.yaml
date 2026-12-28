@@ -7,6 +7,7 @@
 # SEED_RAMP_PER_DAY more each day, up to SEED_RAMP_TOTAL_TARGET), most popular first across all
 # sources. `max_assets` caps each source; together they make the initial registry targets:
 # 10,000 images, 5,000 audio tracks, 2,000 sound effects and 3,000 videos.
+# Videos are short clips only (`max_video_seconds`): reposting platforms cut them to vertical shorts.
 #
 # Each poll keeps the top `top_fraction` of `candidates` by the source's own popularity, and the
 # next cycle (`poll_every_hours`, default 24) moves to the next entry of `queries`/`categories`.
@@ -104,6 +105,43 @@
 
 # --- Videos: 3,000 ----------------------------------------------------------------------------
 
+# Short clips filed by subject on Commons; the length comes with each file, so long ones never land.
+- id: commons-short-videos
+  adapter_type: wikimedia_commons
+  domain: creative
+  content_kind: media
+  trust_score: 0.9
+  enabled: true
+  config:
+    categories:
+      - Videos of animals
+      - Videos of cats
+      - Videos of dogs
+      - Videos of horses
+      - Videos of fish
+      - Videos of water
+      - Videos of waterfalls
+      - Videos of oceans
+      - Videos of rain
+      - Videos of clouds
+      - Videos of fire
+      - Videos of snow
+      - Time-lapse videos
+      - Slow motion videos
+      - Videos of trains
+      - Videos of aircraft
+      - Videos of cities
+      - Videos of sports
+      - Videos of dance
+      - Videos of food
+    candidates: 400
+    top_fraction: 0.5
+    max_video_seconds: 90
+    max_assets: 2000
+    auto_approve: true
+
+# Public domain shorts. Each file's length is checked before it's listed, so feature films and
+# reels without a known length are left out.
 - id: archive-public-domain-films
   adapter_type: internet_archive
   domain: creative
@@ -112,14 +150,14 @@
   enabled: true
   config:
     queries:
+      - "collection:(nasa) AND mediatype:(movies)"
       - "collection:(prelinger) AND mediatype:(movies)"
-      - "collection:(feature_films) AND mediatype:(movies)"
       - "collection:(classic_cartoons) AND mediatype:(movies)"
       - "collection:(publicdomainmovies) AND mediatype:(movies)"
-      - "collection:(nasa) AND mediatype:(movies)"
     candidates: 500
     top_fraction: 0.3
-    max_assets: 3000
+    max_video_seconds: 120
+    max_assets: 1000
     auto_approve: true
 
 # Vine uploads: not open-license and fingerprint-only. They need authorization first, and a creator
