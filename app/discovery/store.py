@@ -635,6 +635,30 @@ class DiscoveryStore:
                 )
                 return [dict(r) for r in cur.fetchall()]
 
+    def prioritize_seed_jobs(self) -> int:
+        """Pictures, then audio, then video among waiting seed jobs: pictures fingerprint in
+        seconds, films take minutes. Returns how many jobs moved."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE discovery_jobs j
+                    SET priority_score = p.score, updated_at = NOW()
+                    FROM (
+                        SELECT j2.id,
+                               CASE a.media_type WHEN 'image' THEN 700 WHEN 'audio' THEN 600 ELSE 500 END AS score
+                        FROM discovery_jobs j2
+                        JOIN discovery_assets a ON a.id = j2.discovery_asset_id
+                        WHERE j2.status = 'pending' AND j2.job_type = 'embed_asset'
+                          AND a.rights_class IS NOT NULL
+                    ) p
+                    WHERE j.id = p.id AND j.priority_score <> p.score
+                    """
+                )
+                moved = cur.rowcount
+                conn.commit()
+                return moved
+
     def source_asset_count(self, source_id: str) -> int:
         with get_db_connection() as conn:
             with conn.cursor() as cur:

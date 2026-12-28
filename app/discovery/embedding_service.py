@@ -48,6 +48,20 @@ class SeedVideoTooLong(Exception):
     """A seed video is longer than reposts need; it is excluded rather than fingerprinted."""
 
 
+# A 3-minute clip is well under this; bigger files are feature-length masters.
+SEED_MAX_VIDEO_BYTES = 200 * 1024 * 1024
+
+
+async def remote_size_bytes(url: str) -> int | None:
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.head(url)
+        length = resp.headers.get("content-length")
+        return int(length) if resp.status_code < 400 and length else None
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
 def media_duration_seconds(path: str) -> float | None:
     import subprocess
 
@@ -162,11 +176,26 @@ async def embed_discovered_asset(
         creator_tiktok_handle=creator_tiktok_handle,
     )
     media_id = f"disc_{uuid.uuid4()}"
+    if slice_test and code == MEDIA_TYPE_VIDEO and not is_tiktok_url(external_source_url):
+        from app.discovery.sources.open_media import SEED_MAX_VIDEO_SECONDS
+
+        # ffprobe reads just the header over HTTP: a long film is skipped without downloading it.
+        remote = await asyncio.to_thread(media_duration_seconds, external_source_url)
+        if remote is not None and remote > SEED_MAX_VIDEO_SECONDS:
+            raise SeedVideoTooLong(f"{remote:.0f}s is longer than {SEED_MAX_VIDEO_SECONDS}s")
+        size = await remote_size_bytes(external_source_url)
+        if size is not None and size > SEED_MAX_VIDEO_BYTES:
+            raise SeedVideoTooLong(f"{size} bytes is larger than {SEED_MAX_VIDEO_BYTES}")
     try:
         fetch_url = external_source_url
         if is_tiktok_url(external_source_url):
             fetch_url = await resolve_embed_media_url(external_source_url)
         path, _content_type = await download_media(fetch_url)
+    except ValueError as exc:
+        # A seed file too big to download is skipped for good, not retried.
+        if slice_test and "exceeds max bytes" in str(exc):
+            raise SeedVideoTooLong(str(exc)) from exc
+        raise
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         logger.warning(

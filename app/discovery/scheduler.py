@@ -127,6 +127,7 @@ class DiscoveryScheduler:
         import_settings = SeedRampSettings.from_row(self.repo.seed_import_settings())
         if embed_enabled():
             stats["seed_admitted"] = self._admit_seed_backlog(import_settings)
+            self.repo.prioritize_seed_jobs()
         if not import_settings.paused:
             stats["anchors_queued"] = self._queue_anchors()
         return stats
