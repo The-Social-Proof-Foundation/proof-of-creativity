@@ -39,14 +39,15 @@
     candidates: 1000
     top_fraction: 0.1
 
-# Needs FREESOUND_API_KEY. Uses the HQ mp3 preview; originals need OAuth.
-- id: freesound-popular
-  adapter_type: freesound
+- id: openverse-sound-effects
+  adapter_type: openverse
   domain: creative
   content_kind: media
   trust_score: 0.75
   enabled: true
   config:
+    media: audio
+    category: sound_effect
     query: ""
     candidates: 600
     top_fraction: 0.2

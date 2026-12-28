@@ -419,6 +419,22 @@ class JobRepository:
                 )
                 return cur.fetchone() is not None
 
+    def has_active_job_for_post(self, network: str, job_type: str, post_id: str) -> bool:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT 1 FROM oracle_jobs
+                    WHERE network = %s
+                      AND job_type = %s
+                      AND status IN ('pending', 'processing')
+                      AND post_id = %s
+                    LIMIT 1
+                    """,
+                    (network, job_type, post_id),
+                )
+                return cur.fetchone() is not None
+
 
 class AttestationRepository:
     def insert(self, record: dict) -> str:

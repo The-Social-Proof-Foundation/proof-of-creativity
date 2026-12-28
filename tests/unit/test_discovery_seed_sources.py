@@ -1,6 +1,5 @@
 """Seed corpus: open-media adapters, popularity cut, slice offsets."""
 
-import os
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -97,29 +96,12 @@ def test_commons_popularity_is_global_usage():
     assert records[0]["title"] == "A.jpg"
 
 
-def test_freesound_uses_preview_and_downloads():
-    results = [
-        {
-            "id": 7,
-            "name": "rain",
-            "username": "u",
-            "license": "http://creativecommons.org/publicdomain/zero/1.0/",
-            "previews": {"preview-hq-mp3": "https://fs/7.mp3"},
-            "num_downloads": 100,
-            "avg_rating": 5,
-        },
-        {"id": 8, "previews": {}},
-    ]
-    records = open_media.parse_freesound_results(_source("freesound"), results)
-    assert len(records) == 1
-    assert records[0]["external_source_url"] == "https://fs/7.mp3"
-    assert records[0]["popularity_score"] == pytest.approx(150)
-    assert records[0]["media_type"] == "audio"
-
-
-def test_freesound_skipped_without_key():
-    with patch.dict(os.environ, {"FREESOUND_API_KEY": ""}):
-        assert open_media.fetch_freesound(_source("freesound")) == []
+def test_openverse_audio_keeps_its_category():
+    results = [{"url": "https://a/w.mp3", "license": "cc0", "category": "sound_effect"}]
+    records = open_media.parse_openverse_results(_source("openverse"), "audio", results, offset=0, total=1)
+    assert records[0]["metadata"]["audio_category"] == "sound_effect"
+    image = open_media.parse_openverse_results(_source("openverse"), "images", results, offset=0, total=1)
+    assert "audio_category" not in image[0]["metadata"]
 
 
 def test_archive_docs_and_file_pick():

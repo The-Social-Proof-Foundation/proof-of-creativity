@@ -18,6 +18,7 @@ from app.discovery.lifecycle import (
     parse_callback_event,
     transition,
 )
+from app.discovery.seed_ramp import SeedRampSnapshot
 
 
 def _utcnow() -> datetime:
@@ -83,7 +84,10 @@ class DiscoveryStore:
         with get_db_connection() as conn:
             with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT enabled, trust_score, last_polled_at FROM discovery_sources WHERE id = %s",
+                    """
+                    SELECT enabled, trust_score, last_polled_at, max_assets_override
+                    FROM discovery_sources WHERE id = %s
+                    """,
                     (source_id,),
                 )
                 row = cur.fetchone()
@@ -286,6 +290,7 @@ class DiscoveryStore:
         work_confidence: float,
         embedding_version: str,
         identity_hash: str | None = None,
+        corpus_media_id: str | None = None,
     ) -> None:
         with get_db_connection() as conn:
             with conn.cursor() as cur:
@@ -294,10 +299,11 @@ class DiscoveryStore:
                     UPDATE discovery_assets
                     SET work_confidence = %s,
                         active_embedding_version = %s,
+                        corpus_media_id = COALESCE(%s, corpus_media_id),
                         updated_at = NOW()
                     WHERE id = %s
                     """,
-                    (work_confidence, embedding_version, asset_id),
+                    (work_confidence, embedding_version, corpus_media_id, asset_id),
                 )
                 if identity_hash:
                     cur.execute(
@@ -470,6 +476,226 @@ class DiscoveryStore:
             # Seed adapters set a rights class; older discovery rows have none.
             "seed": asset.get("rights_class") is not None,
         }
+
+    # --- Seed ramp, backlog and duplicates -----------------------------------------------------
+    # Seed assets are the rows a seed adapter wrote: they always carry a rights class.
+
+    def seed_ramp_snapshot(self) -> SeedRampSnapshot:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int
+                    FROM discovery_assets
+                    WHERE rights_class IS NOT NULL
+                      AND lifecycle_state NOT IN ('discovered', 'normalized')
+                    """
+                )
+                admitted = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    SELECT MIN(j.created_at),
+                           COUNT(*) FILTER (
+                               WHERE j.status IN ('completed', 'failed')
+                                 AND j.updated_at >= NOW() - INTERVAL '24 hours'
+                           )::int,
+                           COUNT(*) FILTER (
+                               WHERE j.status = 'failed'
+                                 AND j.updated_at >= NOW() - INTERVAL '24 hours'
+                           )::int
+                    FROM discovery_jobs j
+                    JOIN discovery_assets a ON a.id = j.discovery_asset_id
+                    WHERE j.job_type = 'embed_asset' AND a.rights_class IS NOT NULL
+                    """
+                )
+                first, recent, failed = cur.fetchone()
+                return SeedRampSnapshot(
+                    admitted=admitted,
+                    first_admitted_at=first,
+                    recent_jobs=int(recent or 0),
+                    recent_failed=int(failed or 0),
+                )
+
+    def seed_backlog(self, limit: int) -> list[dict]:
+        """Approved seed assets not yet sent to embedding, most popular first across all sources."""
+        if limit <= 0:
+            return []
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT id::text, priority_score
+                    FROM discovery_assets
+                    WHERE rights_class IS NOT NULL
+                      AND review_status = 'approved'
+                      AND lifecycle_state IN ('discovered', 'normalized')
+                    ORDER BY popularity_score DESC NULLS LAST, discovered_at
+                    LIMIT %s
+                    """,
+                    (limit,),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    # Editable fields of seed_import_settings and their bounds.
+    IMPORT_SETTINGS = {
+        "ramp_start": (0, 100_000),
+        "ramp_per_day": (0, 100_000),
+        "total_target": (0, 1_000_000),
+        "max_failure_rate": (0.0, 1.0),
+        "paused": (False, True),
+    }
+
+    def seed_import_settings(self) -> dict:
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute("SELECT * FROM seed_import_settings WHERE id")
+                row = cur.fetchone()
+                return dict(row) if row else {
+                    "paused": False, "ramp_start": 500, "ramp_per_day": 2000,
+                    "total_target": 20000, "max_failure_rate": 0.25,
+                }
+
+    def update_seed_import_settings(self, changes: dict, actor: str) -> dict:
+        sets = [f"{column} = %s" for column in changes] + ["updated_by = %s", "updated_at = NOW()"]
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"UPDATE seed_import_settings SET {', '.join(sets)} WHERE id RETURNING *",
+                    (*changes.values(), actor),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                return dict(row)
+
+    def update_source_controls(
+        self,
+        source_id: str,
+        *,
+        enabled: bool | None,
+        trust_score: float | None,
+        max_assets: int | None,
+        clear_max_assets: bool = False,
+    ) -> bool:
+        sets, params = ["updated_at = NOW()"], []
+        if enabled is not None:
+            sets.append("enabled = %s")
+            params.append(enabled)
+        if trust_score is not None:
+            sets.append("trust_score = %s")
+            params.append(trust_score)
+        if clear_max_assets:
+            sets.append("max_assets_override = NULL")
+        elif max_assets is not None:
+            sets.append("max_assets_override = %s")
+            params.append(max_assets)
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"UPDATE discovery_sources SET {', '.join(sets)} WHERE id = %s", (*params, source_id))
+                updated = cur.rowcount > 0
+                conn.commit()
+                return updated
+
+    def seed_source_stats(self) -> list[dict]:
+        """Every seed source with its controls and how far its assets have got."""
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT s.id::text, s.adapter_type, s.enabled, s.trust_score, s.last_polled_at,
+                           s.max_assets_override, s.config->'config'->>'max_assets' AS yaml_max_assets,
+                           s.config->>'id' AS name,
+                           COUNT(a.id)::int AS assets,
+                           COUNT(a.id) FILTER (WHERE a.lifecycle_state IN (
+                               'indexed', 'matched', 'provenance_confirmed', 'vault_eligible',
+                               'vault_created', 'claimed'))::int AS fingerprinted,
+                           COUNT(a.id) FILTER (WHERE a.lifecycle_state IN ('queued', 'acquiring', 'embedded'))::int
+                               AS in_progress,
+                           COUNT(a.id) FILTER (WHERE a.lifecycle_state = 'failed')::int AS failed,
+                           COUNT(a.id) FILTER (WHERE a.rights_class = 'open')::int AS reusable,
+                           COUNT(a.id) FILTER (WHERE a.duplicate_of_asset_id IS NOT NULL)::int AS duplicates
+                    FROM discovery_sources s
+                    LEFT JOIN discovery_assets a ON a.source_id = s.id
+                    WHERE s.adapter_type IN ('openverse', 'wikimedia_commons', 'internet_archive')
+                    GROUP BY s.id
+                    ORDER BY s.config->>'id'
+                    """
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def source_asset_count(self, source_id: str) -> int:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*)::int FROM discovery_assets WHERE source_id = %s", (source_id,))
+                return int(cur.fetchone()[0])
+
+    def mark_duplicate(self, asset_id: str, duplicate_of: str, score: float) -> None:
+        """Link to the earlier record of the same work. Creator and rights fields stay as they are."""
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE discovery_assets
+                    SET duplicate_of_asset_id = %s, duplicate_score = %s, updated_at = NOW()
+                    WHERE id = %s AND id <> %s
+                    """,
+                    (duplicate_of, score, asset_id, duplicate_of),
+                )
+                conn.commit()
+
+    def reusable_catalog(self, *, after: tuple[datetime, str] | None, limit: int) -> list[dict]:
+        """Seed works others may repost: open license, fingerprinted, and not a copy of another
+        row. Ordered by (updated_at, id) so callers can sync incrementally."""
+        params: list[Any] = []
+        cursor_sql = ""
+        if after is not None:
+            cursor_sql = "AND (a.updated_at, a.id) > (%s, %s::uuid)"
+            params += [after[0], after[1]]
+        params.append(limit)
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    SELECT a.id::text AS discovery_asset_id, a.external_source_url, a.media_type,
+                           a.license, a.popularity_score, a.canonical_metadata, a.slice_test_status,
+                           a.updated_at, s.adapter_type AS source
+                    FROM discovery_assets a
+                    LEFT JOIN discovery_sources s ON s.id = a.source_id
+                    WHERE a.rights_class = 'open'
+                      AND a.review_status = 'approved'
+                      AND a.duplicate_of_asset_id IS NULL
+                      AND a.lifecycle_state IN (
+                          'indexed', 'matched', 'provenance_confirmed', 'vault_eligible',
+                          'vault_created', 'claimed'
+                      )
+                      {cursor_sql}
+                    ORDER BY a.updated_at, a.id
+                    LIMIT %s
+                    """,
+                    params,
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def match_rights(self, asset_id: str) -> dict | None:
+        """What a match against this asset may decide: its rights class and whether its creator
+        was approved. Seed rows without an approved creator never route money anywhere."""
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT a.id::text AS discovery_asset_id, a.rights_class, a.license,
+                           a.external_source_url, a.canonical_metadata, a.media_type,
+                           a.corpus_media_id,
+                           (a.rights_class IS NOT NULL) AS seed,
+                           COALESCE(c.review_status = 'approved', FALSE) AS creator_approved,
+                           c.primary_x_handle, c.identity_hash
+                    FROM discovery_assets a
+                    LEFT JOIN creator_candidates c ON c.id = a.creator_candidate_id
+                    WHERE a.id = %s
+                    """,
+                    (asset_id,),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
 
     # --- Seed review controls -----------------------------------------------------------------
 

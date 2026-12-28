@@ -76,7 +76,10 @@ class DiscoveryWorker:
                 work_confidence=result.work_confidence,
                 embedding_version=result.embedding_version,
                 identity_hash=result.identity_hash,
+                corpus_media_id=result.media_id,
             )
+            if result.duplicate_of:
+                self.repo.mark_duplicate(asset_id, result.duplicate_of, result.duplicate_score or 0.0)
             if result.slice_test is not None:
                 self.repo.set_slice_test(asset_id, result.slice_test.status, result.slice_test.score)
             self.repo.complete_job(job_id, status="completed")

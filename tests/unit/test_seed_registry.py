@@ -1,0 +1,209 @@
+"""Seed registry: ramp, query rotation, duplicate links, anchors and who a seeded work pays."""
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from app.discovery.embedding_service import earlier_copy
+from app.discovery.scheduler import DiscoveryScheduler
+from app.discovery.seed_ramp import SeedRampSettings, SeedRampSnapshot, is_holding, ramp_cap, seed_allowance
+from app.discovery.sources import open_media
+from app.discovery.sources.config_loader import SourceConfig
+from app.services.analysis.pipeline import payable_identity
+from app.services.media_asset_submission import (
+    CLAIM_TYPE_AUTHORSHIP,
+    DEFAULT_VISUAL_USAGES,
+    USAGE_SOCIAL_POST,
+    seed_anchor_commitments,
+    seed_anchor_rights,
+)
+
+NOW = datetime(2026, 12, 28, tzinfo=timezone.utc)
+SETTINGS = SeedRampSettings(start=500, per_day=2000, total_target=20000, max_failure_rate=0.25)
+CLAIMANT = "0x" + "ab" * 32
+ORACLE = "0x" + "cd" * 32
+
+
+def _snapshot(admitted=0, first=None, recent=0, failed=0):
+    return SeedRampSnapshot(admitted=admitted, first_admitted_at=first, recent_jobs=recent, recent_failed=failed)
+
+
+# --- Ramp ------------------------------------------------------------------------------------
+
+
+def test_ramp_starts_small_then_grows_daily_up_to_the_target():
+    assert ramp_cap(SETTINGS, None, NOW) == 500
+    assert ramp_cap(SETTINGS, NOW - timedelta(hours=23), NOW) == 500
+    assert ramp_cap(SETTINGS, NOW - timedelta(days=1), NOW) == 2500
+    assert ramp_cap(SETTINGS, NOW - timedelta(days=30), NOW) == 20000
+
+
+def test_allowance_is_what_the_cap_leaves():
+    assert seed_allowance(SETTINGS, _snapshot(), NOW) == 500
+    assert seed_allowance(SETTINGS, _snapshot(admitted=480, first=NOW), NOW) == 20
+    assert seed_allowance(SETTINGS, _snapshot(admitted=900, first=NOW), NOW) == 0
+
+
+def test_ramp_holds_on_a_high_failure_rate_once_there_are_enough_jobs():
+    assert not is_holding(SETTINGS, _snapshot(recent=10, failed=9))
+    assert is_holding(SETTINGS, _snapshot(recent=100, failed=30))
+    assert not is_holding(SETTINGS, _snapshot(recent=100, failed=20))
+    assert seed_allowance(SETTINGS, _snapshot(first=NOW, recent=100, failed=30), NOW) == 0
+
+
+def test_a_paused_import_admits_nothing():
+    paused = SeedRampSettings(start=500, per_day=2000, total_target=20000, max_failure_rate=0.25, paused=True)
+    assert seed_allowance(paused, _snapshot(), NOW) == 0
+    assert SeedRampSettings.from_row(
+        {"ramp_start": 10, "ramp_per_day": 5, "total_target": 100, "max_failure_rate": 0.5, "paused": True}
+    ).paused
+
+
+# --- Sources ---------------------------------------------------------------------------------
+
+
+def test_queries_rotate_one_per_poll_cycle():
+    cfg = {"queries": ["a", "b", "c"], "poll_every_hours": 24}
+    day = 24 * 3600
+    picks = [open_media.rotating_choice(cfg, "queries", "query", "", now=d * day) for d in range(4)]
+    assert picks == ["a", "b", "c", "a"]
+    assert open_media.rotating_choice({"query": "x"}, "queries", "query", "") == "x"
+    assert open_media.rotating_choice({}, "categories", "category", "Featured") == "Featured"
+
+
+def test_openverse_keeps_listed_pages_when_paging_is_cut_off():
+    source = SourceConfig(id="ov", adapter_type="openverse", raw={"config": {"candidates": 60}})
+    page = {"results": [{"url": f"https://a/{i}.jpg", "license": "cc0"} for i in range(20)]}
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json=page) if calls["n"] == 1 else httpx.Response(401, json={})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with patch.object(open_media, "_client", return_value=client):
+        records = open_media.fetch_openverse(source)
+    assert len(records) == 20
+
+
+# --- Duplicates ------------------------------------------------------------------------------
+
+
+def _match(score, asset_id, scope="discovered"):
+    return SimpleNamespace(
+        similarity_score=score,
+        match_details={"corpus_scope": scope, "discovery_asset_id": asset_id},
+    )
+
+
+def test_earlier_copy_links_only_close_discovered_matches_of_other_assets():
+    matches = [
+        _match(0.99, "self"),
+        _match(0.98, "other"),
+        _match(0.995, "platform-row", scope="platform"),
+        _match(0.90, "loose"),
+    ]
+    assert earlier_copy(matches, "self") == ("other", 0.98)
+    assert earlier_copy([_match(0.9, "x")], "self") == (None, None)
+
+
+# --- Anchors ---------------------------------------------------------------------------------
+
+
+def test_open_license_anchor_is_royalty_free_irrevocable_and_credits_by_licenses():
+    rights = seed_anchor_rights(claimant=CLAIMANT, license_code="by-sa", evidence={"source_url": "u"})
+    assert {g["usage_class"] for g in rights["usage_grants"]} == set(DEFAULT_VISUAL_USAGES)
+    assert all(g["compensation_bps"] == 0 and not g["revocable"] for g in rights["usage_grants"])
+    assert all(g["attribution_required"] and g["commercial_use_permitted"] for g in rights["usage_grants"])
+    cc0 = seed_anchor_rights(claimant=CLAIMANT, license_code="cc0", evidence={})
+    assert not any(g["attribution_required"] for g in cc0["usage_grants"])
+    authors = [c["claimant"] for c in rights["claims"] if c["claim_type"] == CLAIM_TYPE_AUTHORSHIP]
+    assert authors == [CLAIMANT]
+
+
+def test_restricted_license_anchor_only_allows_credited_non_commercial_posts():
+    rights = seed_anchor_rights(claimant=CLAIMANT, license_code="by-nc", evidence={})
+    assert [g["usage_class"] for g in rights["usage_grants"]] == [USAGE_SOCIAL_POST]
+    grant = rights["usage_grants"][0]
+    assert grant["attribution_required"] and not grant["commercial_use_permitted"]
+
+
+def test_anchor_commitments_are_stable_per_seed_record():
+    a = seed_anchor_commitments("https://x/1.jpg", "disc_1")
+    assert a == seed_anchor_commitments("https://x/1.jpg", "disc_1")
+    assert a != seed_anchor_commitments("https://x/2.jpg", "disc_1")
+    assert all(len(c) == 32 for c in a)
+
+
+def _worker():
+    from app.workers.oracle_worker import OracleWorker
+
+    worker = OracleWorker.__new__(OracleWorker)
+    worker.network = "localnet"
+    worker.vault_lifecycle = SimpleNamespace(
+        beneficiaries=SimpleNamespace(ensure_provisioned=AsyncMock(return_value=CLAIMANT))
+    )
+    worker.submitter = SimpleNamespace(client=SimpleNamespace(wallet=SimpleNamespace(get_address=lambda: ORACLE)))
+    return worker
+
+
+def test_unapproved_seed_creator_gets_nothing_and_the_oracle_holds_the_work():
+    worker = _worker()
+    source = {"discovery_asset_id": "a", "creator_approved": False, "identity_hash": "h", "primary_x_handle": "ann"}
+    assert asyncio.run(worker._seed_claimant(source)) == ORACLE
+    worker.vault_lifecycle.beneficiaries.ensure_provisioned.assert_not_called()
+
+
+def test_approved_seed_creator_is_credited_through_their_vault():
+    worker = _worker()
+    source = {"discovery_asset_id": "a", "creator_approved": True, "identity_hash": "h", "primary_x_handle": "ann"}
+    assert asyncio.run(worker._seed_claimant(source)) == CLAIMANT
+
+
+def test_anchoring_needs_the_oracle_wallet():
+    worker = _worker()
+    worker.submitter = SimpleNamespace(client=None)
+    with pytest.raises(RuntimeError, match="oracle wallet"):
+        asyncio.run(worker._seed_claimant({"discovery_asset_id": "a", "creator_approved": False}))
+
+
+def test_a_match_alone_never_pays_a_seeded_works_creator():
+    assert payable_identity("h", {"seed": True, "creator_approved": False}) is None
+    assert payable_identity("h", {"seed": True, "creator_approved": True}) == "h"
+    # Rows from curated (non-seed) sources keep their configured identity.
+    assert payable_identity("h", {"seed": False, "creator_approved": False}) == "h"
+    assert payable_identity("h", None) == "h"
+
+
+# --- Scheduler -------------------------------------------------------------------------------
+
+
+def _scheduler(repo):
+    scheduler = DiscoveryScheduler.__new__(DiscoveryScheduler)
+    scheduler.repo = repo
+    return scheduler
+
+
+def test_seed_backlog_is_admitted_within_the_allowance():
+    repo = MagicMock()
+    repo.seed_ramp_snapshot.return_value = _snapshot(admitted=498, first=datetime.now(timezone.utc))
+    repo.seed_backlog.side_effect = lambda limit: [{"id": f"a{i}", "priority_score": 800} for i in range(limit)]
+    repo.enqueue_embed_job.return_value = "job"
+    assert _scheduler(repo)._admit_seed_backlog(SETTINGS) == 2
+    repo.seed_backlog.assert_called_once_with(2)
+
+
+def test_max_assets_caps_new_rows_per_source():
+    repo = MagicMock()
+    repo.source_asset_count.return_value = 5990
+    capped = SourceConfig(id="s", adapter_type="openverse", raw={"config": {"max_assets": 6000}})
+    uncapped = SourceConfig(id="s", adapter_type="openverse", raw={"config": {}})
+    scheduler = _scheduler(repo)
+    assert scheduler._room_left(capped, "pk") == 10
+    assert scheduler._room_left(uncapped, "pk") is None
+    # A staff override wins over the YAML cap.
+    assert scheduler._room_left(capped, "pk", override=6500) == 510

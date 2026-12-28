@@ -1,5 +1,17 @@
-# Creative media sources for PoC off-network embed E2E.
-# Requires POC_USE_MANUAL_CURATED=1 for manual_curated adapter.
+# Creative media sources. This is the default config (DISCOVERY_SOURCES_CONFIG unset).
+#
+# `curated-public-images` is the off-network embed E2E set; it needs POC_USE_MANUAL_CURATED=1.
+#
+# The seed sources below build the registry of existing works before users upload. They are
+# auto-approved: rows are embedded as the seed ramp allows (SEED_RAMP_START on day one, then
+# SEED_RAMP_PER_DAY more each day, up to SEED_RAMP_TOTAL_TARGET), most popular first across all
+# sources. `max_assets` caps each source; together they make the initial registry targets:
+# 10,000 images, 5,000 audio tracks, 2,000 sound effects and 3,000 videos.
+#
+# Each poll keeps the top `top_fraction` of `candidates` by the source's own popularity, and the
+# next cycle (`poll_every_hours`, default 24) moves to the next entry of `queries`/`categories`.
+# Only cc0, pdm, by and by-sa are rights_class `open` (reusable). Anything else that a source
+# returns is fingerprint-only: it is matched for attribution but never reposted.
 
 - id: curated-public-images
   adapter_type: manual_curated
@@ -20,3 +32,105 @@
       media_type: image
       title: Gov pillar image sample
       creator_x_handle: null
+
+# --- Images: 10,000 ---------------------------------------------------------------------------
+
+- id: openverse-images
+  adapter_type: openverse
+  domain: creative
+  content_kind: media
+  trust_score: 0.8
+  enabled: true
+  config:
+    media: images
+    licenses: [cc0, pdm, by, by-sa]
+    queries: [animals, wildlife, nature, landscape, ocean, space, city, architecture, food, sports,
+              travel, mountains, birds, flowers, art, painting, vintage, people, street, night]
+    candidates: 240
+    top_fraction: 0.5
+    max_assets: 6000
+    auto_approve: true
+
+- id: commons-featured-pictures
+  adapter_type: wikimedia_commons
+  domain: creative
+  content_kind: media
+  trust_score: 0.9
+  enabled: true
+  config:
+    categories:
+      - Featured pictures on Wikimedia Commons
+      - Valued images
+      - Quality images
+    candidates: 1000
+    top_fraction: 0.2
+    max_assets: 4000
+    auto_approve: true
+
+# --- Audio tracks: 5,000 ----------------------------------------------------------------------
+
+- id: openverse-audio
+  adapter_type: openverse
+  domain: creative
+  content_kind: media
+  trust_score: 0.8
+  enabled: true
+  config:
+    media: audio
+    category: music
+    queries: [music, instrumental, piano, guitar, ambient, electronic, orchestral, acoustic,
+              drums, jazz, lofi, cinematic, speech, poetry, podcast]
+    candidates: 240
+    top_fraction: 0.5
+    max_assets: 5000
+    auto_approve: true
+
+# --- Sound effects: 2,000 (Openverse indexes Freesound and others; no API key) --------------
+
+- id: openverse-sound-effects
+  adapter_type: openverse
+  domain: creative
+  content_kind: media
+  trust_score: 0.75
+  enabled: true
+  config:
+    media: audio
+    category: sound_effect
+    queries: [whoosh, impact, footsteps, rain, crowd, door, explosion, click, nature, water, wind, birds]
+    candidates: 240
+    top_fraction: 0.5
+    max_assets: 2000
+    auto_approve: true
+
+# --- Videos: 3,000 ----------------------------------------------------------------------------
+
+- id: archive-public-domain-films
+  adapter_type: internet_archive
+  domain: creative
+  content_kind: media
+  trust_score: 0.85
+  enabled: true
+  config:
+    queries:
+      - "collection:(prelinger) AND mediatype:(movies)"
+      - "collection:(feature_films) AND mediatype:(movies)"
+      - "collection:(classic_cartoons) AND mediatype:(movies)"
+      - "collection:(publicdomainmovies) AND mediatype:(movies)"
+      - "collection:(nasa) AND mediatype:(movies)"
+    candidates: 500
+    top_fraction: 0.3
+    max_assets: 3000
+    auto_approve: true
+
+# Vine uploads: not open-license and fingerprint-only. They need authorization first, and a creator
+# X handle set in review before a vault can be made.
+- id: archive-vine-uploads
+  adapter_type: internet_archive
+  domain: creative
+  content_kind: media
+  trust_score: 0.7
+  enabled: false
+  config:
+    query: "vine AND mediatype:(movies) AND format:(MPEG4 OR h.264)"
+    candidates: 1000
+    top_fraction: 0.2

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -190,3 +191,89 @@ def test_manifest_caps_source_share_and_owner_takes_rest():
         (norm(OWNER), "5000"),
     ]
     assert manifest["entries"][1]["source_asset_id"] == []
+
+
+ANCHOR = "0x" + "a1" * 32
+UNCLAIMED = "0x" + "cd" * 32  # the oracle wallet
+
+
+def _resolved(asset_id: str) -> dict:
+    return {
+        "tx_hash": "0xfinalize",
+        "events": [{"type": "::MediaAssetResolvedEvent", "parsedJson": {"fields": {"media_asset_id": asset_id}}}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_seeded_work_is_registered_first_and_the_upload_becomes_its_derivative(monkeypatch):
+    monkeypatch.setattr(ow.asyncio, "sleep", AsyncMock())
+    rows: dict[str, dict] = {}
+    worker = make_worker(rows, analysis=_analysis(matches=[_match("disc-seed", 0.99)]))
+    worker.submitter.client = SimpleNamespace(wallet=SimpleNamespace(get_address=lambda: UNCLAIMED))
+    worker.provenance.get_embedding_provenance.side_effect = lambda mid: (
+        {"corpus_scope": "discovered", "discovery_asset_id": "d1"} if mid == "disc-seed" else None
+    )
+    worker.discovery.match_rights.return_value = {
+        "discovery_asset_id": "d1",
+        "media_type": "image",
+        "corpus_media_id": "disc-seed",
+        "seed": True,
+        "creator_approved": False,
+        "license": "cc0",
+        "external_source_url": "https://commons/x.jpg",
+        "canonical_metadata": {"source_page_url": "https://commons/File:X"},
+    }
+    worker.submitter.submit_finalize_media_asset.side_effect = [_resolved(ANCHOR), _resolved(VIDEO)]
+    worker._copied_work_grants = lambda parent, submitter: rows[parent]["rights_json"]["usage_grants"]
+
+    new_id = await _register(worker)
+
+    anchor = rows[ANCHOR]
+    assert anchor["corpus_media_id"] == "disc-seed"
+    assert anchor["originality_status"] == ORIGINALITY_ORIGINAL
+    assert [norm(c) for c in anchor["creators"]] == [norm(UNCLAIMED)]
+    upload = rows[new_id]
+    assert upload["originality_status"] == ORIGINALITY_DERIVATIVE
+    assert upload["lineage_parent_id"] == ANCHOR
+
+
+@pytest.mark.asyncio
+async def test_an_existing_anchor_is_reused():
+    rows = {ANCHOR: {**_original_row(ANCHOR, corpus="disc-seed"), "creators": [UNCLAIMED]}}
+    worker = make_worker(rows, analysis=_analysis(matches=[_match("disc-seed", 0.99)]))
+    new_id = await _register(worker)
+    assert rows[new_id]["lineage_parent_id"] == ANCHOR
+    worker.provenance.get_embedding_provenance.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_anchor_job_registers_an_open_seed_work(monkeypatch):
+    monkeypatch.setattr(ow.asyncio, "sleep", AsyncMock())
+    rows: dict[str, dict] = {}
+    worker = make_worker(rows)
+    worker.submitter.client = SimpleNamespace(wallet=SimpleNamespace(get_address=lambda: UNCLAIMED))
+    worker.discovery.match_rights.return_value = {
+        "discovery_asset_id": "d2",
+        "seed": True,
+        "creator_approved": False,
+        "rights_class": "open",
+        "license": "by",
+        "media_type": "video",
+        "corpus_media_id": "disc-film",
+        "external_source_url": "https://archive.org/download/x/x.mp4",
+        "canonical_metadata": {},
+    }
+    worker.submitter.submit_finalize_media_asset.return_value = _resolved(ANCHOR)
+    with patch.object(ow.event_bus, "publish", new_callable=AsyncMock):
+        result = await worker._process_anchor_seed_asset({"payload": {"discovery_asset_id": "d2"}})
+    assert result == {"asset_id": ANCHOR}
+    assert rows[ANCHOR]["corpus_media_id"] == "disc-film"
+    assert rows[ANCHOR]["metadata"] == {"seed_anchor": "d2"}
+
+
+@pytest.mark.asyncio
+async def test_anchor_job_refuses_works_that_are_not_open():
+    worker = make_worker({})
+    worker.discovery.match_rights.return_value = {"rights_class": "fingerprint_only", "corpus_media_id": "c"}
+    with pytest.raises(ValueError, match="not a fingerprinted open-license work"):
+        await worker._process_anchor_seed_asset({"payload": {"discovery_asset_id": "d3"}})

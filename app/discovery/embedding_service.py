@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from dataclasses import dataclass
 
@@ -39,6 +40,29 @@ class EmbedResult:
     embedding_model: str
     identity_hash: str | None = None
     slice_test: SliceTestResult | None = None
+    duplicate_of: str | None = None
+    duplicate_score: float | None = None
+
+
+def duplicate_threshold() -> float:
+    return float(os.getenv("SEED_DUPLICATE_THRESHOLD", "0.97"))
+
+
+def earlier_copy(matches: list, discovery_asset_id: str) -> tuple[str | None, float | None]:
+    """The already-registered discovered asset this one is a copy of, if any.
+
+    Openverse also indexes Commons, so the same picture often arrives twice. The copy is linked to
+    the earlier record; neither record's creator or rights are changed.
+    """
+    best: tuple[str | None, float | None] = (None, None)
+    for match in matches:
+        details = match.match_details or {}
+        other = details.get("discovery_asset_id")
+        if details.get("corpus_scope") != "discovered" or not other or str(other) == discovery_asset_id:
+            continue
+        if match.similarity_score >= duplicate_threshold() and match.similarity_score > (best[1] or 0):
+            best = (str(other), float(match.similarity_score))
+    return best
 
 
 def _normalize_media_type(media_type: str) -> str:
@@ -184,6 +208,7 @@ async def embed_discovered_asset(
             )
             raise
 
+        duplicate_of, duplicate_score = earlier_copy(matches, discovery_asset_id)
         work_confidence = max((m.similarity_score for m in matches), default=cold_start_work_confidence())
         ctx.work_confidence = work_confidence
         slice_result = None
@@ -210,6 +235,8 @@ async def embed_discovered_asset(
             embedding_model=ctx.embedding_model,
             identity_hash=identity_hash,
             slice_test=slice_result,
+            duplicate_of=duplicate_of,
+            duplicate_score=duplicate_score,
         )
     finally:
         set_active_embedding_context(None)

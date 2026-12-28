@@ -49,7 +49,7 @@ match is routed to the wallet that verified that TikTok account with myso-identi
 
 ## Seed corpus (fingerprint-only, review first)
 
-Seed adapters (`openverse`, `wikimedia_commons`, `freesound`, `internet_archive`) list popular
+Seed adapters (`openverse`, `wikimedia_commons`, `internet_archive`) list popular
 media, keep the top `top_fraction` by each source's own popularity number, and insert rows as
 `review_status=pending`. Nothing is downloaded until a row is approved; the worker then fetches
 to a temp file, fingerprints it, runs the 24 s slice test (audio and video), and deletes the file.
@@ -59,11 +59,60 @@ Example config: `config/discovery/sources.seed.example.yaml`.
 |----------|---------|---------|
 | `SEED_MIN_TRUST_SCORE` | `0.5` | Seed sources below this trust score are not polled |
 | `SEED_SLICE_TEST_ENABLED` | `true` | Run the 24 s slice test on seeded audio/video |
-| `FREESOUND_API_KEY` | unset | Required by the `freesound` adapter |
 
 Access to `/oracle/admin/seed/*` is by wallet, with no shared key. Each request is signed by the
 wallet that holds the on-chain `PoCAdminCap`, and the server checks both the signature and the cap
 through GraphQL. Use `scripts/seed_admin.py` to sign and send requests.
+
+### Production seeding
+
+`config/discovery/sources.localnet.yaml` (the default config) enables the seed sources with
+`auto_approve: true`, so nothing waits on review. Rows are embedded from one backlog, most popular
+first across sources, at the pace of the seed ramp in `seed_import_settings`: `ramp_start` (500)
+admissions on day one, `ramp_per_day` (2000) more each day, never past `total_target` (20000). The
+ramp admits nothing new while `paused`, or while more than `max_failure_rate` (0.25) of the last 24
+hours' embed jobs failed. Each source stops adding rows at its YAML `max_assets` unless staff set
+`max_assets_override`, and `queries`/`categories` rotate one per poll cycle so later polls reach new
+works. Staff change all of this from DripDrop's platform admin panel (it calls `/oracle/seed/import`).
+`scripts/run_discovery_poll_once.py --dry-run` prints what every seed source would keep without
+writing or downloading anything.
+
+An embedded seed asset scoring at least `SEED_DUPLICATE_THRESHOLD` (default 0.97) against an
+earlier discovered asset is linked to it (`duplicate_of_asset_id`); neither row's creator or rights
+change.
+
+### Uploads that match seeded works
+
+A seeded work is not a MediaAsset, so it cannot be a lineage parent by itself. When an upload
+matches one at or above the on-chain threshold and no registered asset matches, the oracle first
+registers the seeded work as an **anchor** MediaAsset (`corpus_media_id` = the seed's corpus row),
+then registers the upload as its derivative. The anchor's author is the approved creator's
+beneficiary vault, or the oracle wallet until the creator takes it over through a rights dispute. Open licenses (cc0, pdm, by, by-sa) become royalty-free, irrevocable grants with
+credit where the license asks for it; any other license allows only credited, non-commercial
+social posts. Anchors commit to the seed record, not file bytes, because raw seed media is never
+stored.
+
+### Reposting seeded works (`/oracle/seed/*`)
+
+DripDrop signs these calls with the key ring both services already share for video source access
+(`VIDEO_POC_HMAC_KEYS`): HMAC-SHA256 over `<timestamp>.<METHOD> <path?query>\n<body>`, sent as
+`X-Key-Id`, `X-Timestamp` and `X-Signature`.
+
+- `GET /oracle/seed/catalog?cursor=&limit=` lists open-license, fingerprinted, non-duplicate
+  seed works with title, creator, license and source page, in `(updated_at, id)` order.
+- `POST /oracle/seed/anchors {discovery_asset_id}` returns the work's anchor MediaAsset id, or
+  queues an `anchor_seed_asset` oracle job and answers `pending`.
+- `GET /oracle/seed/attribution/{post_id}?discovery_asset_id=` is `attributed` once the synced
+  post lists the anchor in `media_asset_ids` and composition analysis has run.
+- `GET /oracle/seed/import`, `PUT /oracle/seed/import/settings` and
+  `PUT /oracle/seed/import/sources/{id}` read and edit the ramp, the pause and per-source caps.
+
+A repost passes the anchor id in `create_post(media_asset_ids)` and no clip commitments, so the
+oracle goes straight to composition analysis. No new MediaAsset is registered for the clip, and
+the page posting it is never recorded as an author.
+
+A match never pays a seeded work's creator unless that creator was approved: the off-network
+escrow path ignores the identity on unapproved seed rows.
 
 Admin routes: list and edit sources, list and approve or reject assets (optionally setting the
 creator's X handle), add and approve creators, and `POST /oracle/admin/seed/vaults/provision`,

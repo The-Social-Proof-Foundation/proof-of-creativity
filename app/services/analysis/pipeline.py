@@ -27,6 +27,14 @@ from app.services.poc_video import analyze_video_similarity
 logger = structlog.get_logger()
 
 
+def payable_identity(identity_hash: str | None, rights: dict | None) -> str | None:
+    """The identity a discovered match may pay. A seeded work's creator is paid only once
+    approved: matching their work is not proof of who made it."""
+    if rights and rights.get("seed") and not rights.get("creator_approved"):
+        return None
+    return identity_hash
+
+
 def _select_discovered_match(matches: list[MediaMatch]) -> MediaMatch | None:
     discovered = [
         m
@@ -149,6 +157,10 @@ class AnalysisService:
                 matched_x_handle = details.get("creator_x_handle")
                 matched_tiktok_handle = details.get("creator_tiktok_handle")
                 identity_hash = details.get("identity_hash")
+                if discovery_asset_id:
+                    identity_hash = payable_identity(
+                        identity_hash, self.discovery.match_rights(str(discovery_asset_id))
+                    )
 
             creator_candidate_id = details.get("creator_candidate_id")
 

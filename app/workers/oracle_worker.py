@@ -52,6 +52,8 @@ from app.services.media_asset_submission import (
     build_finalize_media_asset_move_call,
     build_submit_media_resolution_move_call,
     audio_rights_from_intent,
+    seed_anchor_commitments,
+    seed_anchor_rights,
     usage_permitted,
     verified_visual_registration_rights,
 )
@@ -117,6 +119,7 @@ from app.services.indexer_graphql_client import (
 from app.services.poc_utils import (
     DERIVATIVE_TARGET_WALLET,
     MEDIA_TYPE_AUDIO,
+    MEDIA_TYPE_IMAGE,
     MEDIA_TYPE_VIDEO,
     similarity_float_to_u64_percent,
     truncate_evidence_urls,
@@ -124,6 +127,8 @@ from app.services.poc_utils import (
 )
 
 logger = structlog.get_logger()
+
+SEED_MEDIA_TYPES = {"image": MEDIA_TYPE_IMAGE, "video": MEDIA_TYPE_VIDEO, "audio": MEDIA_TYPE_AUDIO}
 
 POC_GOV_POLL_INTERVAL_SECS = int(os.getenv("POC_GOVERNANCE_POLL_INTERVAL_SECS", "30"))
 POC_GOV_IMPLEMENT_ENABLED = os.getenv("POC_GOVERNANCE_IMPLEMENT_ENABLED", "true").lower() in (
@@ -227,6 +232,8 @@ class OracleWorker:
         self.submitter = TransactionSubmitter(network)
         self.media_assets = MediaAssetRepository()
         self.fingerprint_obs = FingerprintObservationRepository()
+        self.provenance = ProvenanceHitRepository()
+        self.discovery = DiscoveryStore()
         self.asset_usages = MediaAssetUsageRepository()
         self.composition_records = CompositionAnalysisRepository()
         self.pending_assets = PendingDerivativeAssetRepository()
@@ -275,6 +282,8 @@ class OracleWorker:
                     await self._process_materialize_policy(job)
                 elif job_type == "refresh_post_usage_decisions":
                     await self._process_refresh_post_usage_decisions(job)
+                elif job_type == "anchor_seed_asset":
+                    job_result = await self._process_anchor_seed_asset(job)
                 elif job_type == "analyze_composition":
                     await self._process_analyze_composition(job)
                 elif job_type == "poc_gov_finalize_rights":
@@ -656,18 +665,22 @@ class OracleWorker:
         payload: dict,
     ) -> str:
         """Run finalize_media_asset for a resolution request; return canonical MediaAsset.id."""
-        existing_asset_id = self.fingerprint_obs.find_asset_for_fingerprint(self.network, fp_hex)
-        if not existing_asset_id:
-            existing = self.media_assets.find_by_fingerprint(self.network, fp_hex)
-            existing_asset_id = str(existing["asset_id"]) if existing else None
+        # A seed anchor is the registered stand-in for a seeded work: see _register_seed_anchor.
+        anchor = payload.get("_seed_anchor")
+        existing_asset_id = None
+        if not anchor:
+            existing_asset_id = self.fingerprint_obs.find_asset_for_fingerprint(self.network, fp_hex)
+            if not existing_asset_id:
+                existing = self.media_assets.find_by_fingerprint(self.network, fp_hex)
+                existing_asset_id = str(existing["asset_id"]) if existing else None
 
         link_existing = existing_asset_id
         originality = ORIGINALITY_DERIVATIVE if link_existing else ORIGINALITY_ORIGINAL
         lineage = link_existing if link_existing else None
-        corpus_media_id: str | None = None
-        listened: dict = {}
+        corpus_media_id: str | None = anchor["corpus_media_id"] if anchor else None
+        listened: dict = {"seed_anchor": anchor["discovery_asset_id"]} if anchor else {}
 
-        if not link_existing:
+        if not link_existing and not anchor:
             # Near-duplicates (re-encode, crop, screen recording) become derivatives of the
             # earliest registered match; the original's owner can dispute afterwards.
             similar_parent, corpus_media_id, listened = await self._match_registered_asset(
@@ -684,6 +697,8 @@ class OracleWorker:
             rights_payload = existing_rights.get("rights_json") or {}
             if not rights_payload.get("claims") or not rights_payload.get("usage_grants"):
                 raise ValueError("dedup target has no verified rights snapshot")
+        elif anchor:
+            rights_payload = anchor["rights"]
         elif media_type == 3:
             rights_payload = audio_rights_from_intent(
                 intent=dict(payload.get("rights_intent") or {}),
@@ -905,6 +920,7 @@ class OracleWorker:
         parent_assets = self._parent_post_asset_ids(payload.get("parent_post_id"))
         best_key = None
         best_asset: str | None = None
+        unregistered: list[tuple[str, int]] = []
         for media_id, score in candidates:
             if score < threshold:
                 continue
@@ -914,6 +930,7 @@ class OracleWorker:
                 continue
             row = self.media_assets.find_by_corpus_media_id(self.network, media_id)
             if not row:
+                unregistered.append((media_id, score))
                 continue
             if media_type == MEDIA_TYPE_AUDIO and int(row.get("media_type") or 0) != MEDIA_TYPE_AUDIO:
                 continue
@@ -922,6 +939,11 @@ class OracleWorker:
             if best_key is None or key < best_key:
                 best_key = key
                 best_asset = asset_id
+        if best_asset is None and unregistered:
+            # A seeded work is not a MediaAsset yet. Registering it first keeps the uploader from
+            # being recorded as the original author of someone else's work.
+            best_asset = await self._seed_anchor_for(unregistered, media_type)
+
         def find_asset(media_id: str) -> dict | None:
             return self.media_assets.find_by_corpus_media_id(self.network, media_id)
 
@@ -939,6 +961,115 @@ class OracleWorker:
             else {}
         )
         return best_asset, (str(corpus_media_id) if corpus_media_id else None), listened
+
+    async def _seed_anchor_for(self, matches: list[tuple[str, int]], media_type: int) -> str | None:
+        """The seed anchor for the best-scoring seeded work among `matches`, registered if needed."""
+        store = self.discovery
+        for media_id, _score in sorted(matches, key=lambda m: m[1], reverse=True):
+            found = self.provenance.get_embedding_provenance(media_id) or {}
+            discovery_asset_id = found.get("discovery_asset_id")
+            if found.get("corpus_scope") != "discovered" or not discovery_asset_id:
+                continue
+            source = store.match_rights(str(discovery_asset_id))
+            if not source or not source.get("seed"):
+                continue
+            seed_type = SEED_MEDIA_TYPES.get(str(source.get("media_type")))
+            # A song's parent is always another song; pictures and videos anchor each other.
+            if seed_type is None or (media_type == MEDIA_TYPE_AUDIO) != (seed_type == MEDIA_TYPE_AUDIO):
+                continue
+            # Video matches name a frame; the anchor is keyed by the seed's own corpus row.
+            corpus_id = str(source.get("corpus_media_id") or media_id)
+            return await self._register_seed_anchor(source, corpus_id, seed_type)
+        return None
+
+    async def _process_anchor_seed_asset(self, job: dict) -> dict:
+        """Register a reusable seed work as its anchor MediaAsset, ahead of any upload."""
+        payload = job.get("payload") or {}
+        if isinstance(payload, str):
+            import json
+
+            payload = json.loads(payload)
+        discovery_asset_id = str(payload.get("discovery_asset_id") or "")
+        source = self.discovery.match_rights(discovery_asset_id)
+        if not source or source.get("rights_class") != "open" or not source.get("corpus_media_id"):
+            raise ValueError(f"seed asset {discovery_asset_id} is not a fingerprinted open-license work")
+        seed_type = SEED_MEDIA_TYPES.get(str(source.get("media_type")))
+        if seed_type is None:
+            raise ValueError(f"seed asset {discovery_asset_id} has unsupported media type")
+        asset_id = await self._register_seed_anchor(source, str(source["corpus_media_id"]), seed_type)
+        return {"asset_id": asset_id}
+
+    async def _register_seed_anchor(self, source: dict, corpus_media_id: str, media_type: int) -> str:
+        """Register a seeded work as its own MediaAsset, credited to its creator's vault or, until
+        the creator is approved, to the oracle wallet. Uploads that match it become derivatives."""
+        existing = self.media_assets.find_by_corpus_media_id(self.network, corpus_media_id)
+        if existing:
+            return str(existing["asset_id"])
+        claimant = await self._seed_claimant(source)
+        meta = source.get("canonical_metadata") or {}
+        if isinstance(meta, str):
+            import json
+
+            meta = json.loads(meta)
+        rights = seed_anchor_rights(
+            claimant=claimant,
+            license_code=source.get("license"),
+            evidence={
+                "source_url": source.get("external_source_url"),
+                "source_page_url": meta.get("source_page_url"),
+                "license": source.get("license"),
+                "license_url": meta.get("license_url"),
+                "creator_name": meta.get("creator_name"),
+            },
+        )
+        content, fingerprint = seed_anchor_commitments(str(source["external_source_url"]), corpus_media_id)
+        from app.chain.ptb_builder import extract_created_object_id, extract_event_field
+
+        submit_tx = self.submitter.submit_move_call(
+            build_submit_media_resolution_move_call(
+                content_commitment=content,
+                observed_fingerprint_commitment=fingerprint,
+                media_type=media_type,
+            )
+        )
+        request_id = extract_event_field(submit_tx, "MediaResolutionRequestedEvent", "request_id")
+        request_id = request_id or extract_created_object_id(submit_tx)
+        if not request_id:
+            raise ValueError("seed anchor: could not parse MediaResolutionRequestedEvent.request_id")
+        asset_id = await self._finalize_media_resolution(
+            request_id=str(request_id),
+            fp_hex=fingerprint.hex(),
+            content_hex=content.hex(),
+            media_type=media_type,
+            submitter=claimant,
+            payload={
+                "_seed_anchor": {
+                    "rights": rights,
+                    "corpus_media_id": corpus_media_id,
+                    "discovery_asset_id": str(source["discovery_asset_id"]),
+                }
+            },
+        )
+        logger.info(
+            "Seed work registered as anchor asset",
+            discovery_asset_id=source["discovery_asset_id"],
+            asset_id=asset_id,
+            claimant=claimant,
+        )
+        return asset_id
+
+    async def _seed_claimant(self, source: dict) -> str:
+        if source.get("creator_approved") and source.get("identity_hash") and source.get("primary_x_handle"):
+            return await self.vault_lifecycle.beneficiaries.ensure_provisioned(
+                post_id=f"seed:{source['discovery_asset_id']}",
+                identity_hash=str(source["identity_hash"]),
+                username=str(source["primary_x_handle"]),
+            )
+        # Until the creator is approved, the oracle holds the work; a rights dispute moves it to them.
+        client = self.submitter.client
+        if client is None:
+            raise RuntimeError("seed anchors need the oracle wallet; chain writes are not configured")
+        return client.wallet.get_address()
 
     async def _process_resolve_media_asset(self, job: dict) -> None:
         payload = job.get("payload") or {}

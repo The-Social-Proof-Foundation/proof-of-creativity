@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import structlog
 
+from app.discovery.seed_ramp import SeedRampSettings, seed_allowance
 from app.discovery.store import DiscoveryStore
 from app.discovery.sources.config_loader import SourceConfig, default_sources_config_path, load_sources_config
 from app.discovery.sources.open_media import ADAPTERS as OPEN_MEDIA_ADAPTERS, source_settings
@@ -46,14 +47,16 @@ class DiscoveryScheduler:
         self.repo = DiscoveryStore()
 
     def poll_once(self, config_path=None) -> dict[str, int]:
-        stats = {"sources": 0, "records": 0, "assets_new": 0, "jobs_enqueued": 0}
+        stats = {"sources": 0, "records": 0, "assets_new": 0, "jobs_enqueued": 0, "seed_admitted": 0}
         if not discovery_enabled():
             return stats
         sources = load_sources_config(config_path or default_sources_config_path())
+        import_settings = SeedRampSettings.from_row(self.repo.seed_import_settings())
         for source in sources:
             if not source.enabled:
                 continue
             stats["sources"] += 1
+            seed = source.adapter_type in OPEN_MEDIA_ADAPTERS
             source_pk = self.repo.upsert_source(
                 source_id=_source_uuid(source.id),
                 adapter_type=source.adapter_type,
@@ -61,13 +64,14 @@ class DiscoveryScheduler:
                 trust_score=source.trust_score,
                 enabled=source.enabled,
                 config=source.raw,
-                preserve_controls=source.adapter_type in OPEN_MEDIA_ADAPTERS,
+                preserve_controls=seed,
             )
-            if source.adapter_type in OPEN_MEDIA_ADAPTERS:
+            if seed:
                 state = self.repo.source_state(source_pk) or {}
                 trust = float(state.get("trust_score", source.trust_score))
                 if (
-                    not state.get("enabled", True)
+                    import_settings.paused
+                    or not state.get("enabled", True)
                     or trust < seed_min_trust_score()
                     or not self._due(source, state.get("last_polled_at"))
                 ):
@@ -75,21 +79,72 @@ class DiscoveryScheduler:
                 source = replace(source, trust_score=trust)
             self.repo.touch_source_polled(source_pk)
             records = discover_source(source)
+            if seed:
+                records = records[: self._room_left(source, source_pk, state.get("max_assets_override"))]
             stats["records"] += len(records)
             for record in records:
                 asset_id, created = self._ingest_record(source, source_pk, record)
                 if created:
                     stats["assets_new"] += 1
-                # Seed sources land as `pending`; nothing is fetched or fingerprinted until approved.
+                # Seed rows are embedded from the backlog below, at the ramp's pace.
                 if (
-                    embed_enabled()
+                    not seed
+                    and embed_enabled()
                     and self._should_embed(source, record)
                     and self.repo.asset_review_status(asset_id) == "approved"
                 ):
                     job_id = self.repo.enqueue_embed_job(asset_id, priority_score=int(source.trust_score * 1000))
                     if job_id:
                         stats["jobs_enqueued"] += 1
+        if embed_enabled():
+            admitted = self._admit_seed_backlog(import_settings)
+            stats["seed_admitted"] = admitted
+            stats["jobs_enqueued"] += admitted
         return stats
+
+    def dry_run(self, config_path=None) -> dict[str, dict]:
+        """List and rank every enabled seed source without writing anything or downloading media."""
+        report: dict[str, dict] = {}
+        for source in load_sources_config(config_path or default_sources_config_path()):
+            if not source.enabled or source.adapter_type not in OPEN_MEDIA_ADAPTERS:
+                continue
+            records = discover_source(source)
+            limit = self._max_assets(source)
+            if limit is not None:
+                records = records[:limit]
+            by_media: dict[str, int] = {}
+            by_rights: dict[str, int] = {}
+            for record in records:
+                by_media[record["media_type"]] = by_media.get(record["media_type"], 0) + 1
+                rights = record.get("rights_class") or "unknown"
+                by_rights[rights] = by_rights.get(rights, 0) + 1
+            report[source.id] = {"kept": len(records), "media_types": by_media, "rights_classes": by_rights}
+        return report
+
+    def _admit_seed_backlog(self, settings: SeedRampSettings) -> int:
+        allowance = seed_allowance(
+            settings,
+            self.repo.seed_ramp_snapshot(),
+            datetime.now(timezone.utc),
+        )
+        admitted = 0
+        for asset in self.repo.seed_backlog(allowance):
+            if self.repo.enqueue_embed_job(asset["id"], priority_score=int(asset.get("priority_score") or 0)):
+                admitted += 1
+        return admitted
+
+    @staticmethod
+    def _max_assets(source: SourceConfig) -> int | None:
+        raw = source_settings(source).get("max_assets")
+        return int(raw) if raw is not None else None
+
+    def _room_left(self, source: SourceConfig, source_pk: str, override: int | None = None) -> int | None:
+        """How many rows this source may still add before reaching its cap (None: no cap). A staff
+        override from the admin panel wins over the YAML `max_assets`."""
+        limit = override if override is not None else self._max_assets(source)
+        if limit is None:
+            return None
+        return max(0, limit - self.repo.source_asset_count(source_pk))
 
     def _ingest_record(self, source: SourceConfig, source_pk: str, record: dict) -> tuple[str, bool]:
         return self.repo.upsert_asset(

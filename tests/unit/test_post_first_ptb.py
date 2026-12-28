@@ -92,6 +92,9 @@ def make_worker(rows: dict[str, dict], *, analysis: AnalysisResult | None = None
     )
     worker.fingerprint_obs = MagicMock()
     worker.fingerprint_obs.find_asset_for_fingerprint.return_value = None
+    worker.provenance = MagicMock()
+    worker.provenance.get_embedding_provenance.return_value = None
+    worker.discovery = MagicMock()
     worker.asset_usages = MagicMock()
     worker.composition_records = MagicMock()
     worker.analysis = MagicMock()

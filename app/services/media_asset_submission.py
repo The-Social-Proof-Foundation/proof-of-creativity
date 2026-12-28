@@ -446,6 +446,87 @@ def verified_visual_registration_rights(
     }
 
 
+# Licenses whose terms let anyone copy, edit and use the work commercially.
+SEED_OPEN_LICENSES = frozenset({"cc0", "pdm", "by", "by-sa"})
+SEED_ATTRIBUTION_LICENSES = frozenset({"by", "by-sa"})
+
+
+def seed_anchor_commitments(external_source_url: str, corpus_media_id: str) -> tuple[bytes, bytes]:
+    """(content, fingerprint) commitments for a seed anchor.
+
+    The raw seed media is never stored, so an anchor commits to the seed record (its source URL
+    and the corpus row it was fingerprinted as) rather than to file bytes. Uploads still find the
+    anchor through that corpus row, not through these commitments.
+    """
+    content = hashlib.sha256(b"poc:seed_anchor:v1:content:" + external_source_url.encode("utf-8")).digest()
+    fingerprint = hashlib.sha256(b"poc:seed_anchor:v1:fp:" + corpus_media_id.encode("utf-8")).digest()
+    return content, fingerprint
+
+
+def seed_anchor_rights(
+    *,
+    claimant: str,
+    license_code: str | None,
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Claims and grants for a seed work registered as its own MediaAsset.
+
+    `claimant` is the approved creator's beneficiary vault, or the unclaimed-works address until
+    the creator takes the work over through a rights dispute. Open licenses become royalty-free,
+    irrevocable grants for every default use, with credit where the license asks for it. Any other
+    license only allows social posts, non-commercial and with credit: copies can be posted, and
+    composition analysis sends what they earn to the claimant.
+    """
+    code = (license_code or "").strip().lower()
+    is_open = code in SEED_OPEN_LICENSES
+    evidence_commitment = hashlib.sha256(
+        json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).digest()
+    usages = DEFAULT_VISUAL_USAGES if is_open else (USAGE_SOCIAL_POST,)
+    grants = [
+        {
+            "usage_class": usage,
+            "granted_rights": required_rights_for_usage(usage),
+            "license_type": LICENSE_ROYALTY_FREE,
+            "compensation_type": COMPENSATION_NONE,
+            "compensation_bps": 0,
+            "attribution_required": not is_open or code in SEED_ATTRIBUTION_LICENSES,
+            "derivatives_permitted": is_open,
+            "commercial_use_permitted": is_open,
+            "effective_from": 0,
+            "expires_at": None,
+            # Creative Commons grants cannot be withdrawn once given.
+            "revocable": not is_open,
+        }
+        for usage in usages
+    ]
+    controlled = 0
+    for grant in grants:
+        controlled |= int(grant["granted_rights"])
+    claims = [
+        default_claim(
+            CLAIM_TYPE_AUTHORSHIP,
+            claimant,
+            verification_status=CLAIM_ORACLE_VERIFIED,
+            evidence_commitment=evidence_commitment,
+        ),
+        default_claim(
+            CLAIM_TYPE_RIGHTS_CONTROL,
+            claimant,
+            controlled,
+            verification_status=CLAIM_ORACLE_VERIFIED,
+            evidence_commitment=evidence_commitment,
+        ),
+        default_claim(
+            CLAIM_TYPE_LICENSE_AUTHORITY,
+            claimant,
+            verification_status=CLAIM_ORACLE_VERIFIED,
+            evidence_commitment=evidence_commitment,
+        ),
+    ]
+    return {"claims": claims, "usage_grants": grants, "evidence_commitment": evidence_commitment}
+
+
 def default_beneficiary_splits(owner: str) -> list[dict[str, Any]]:
     return [{"beneficiary": owner, "share_bps": str(MANIFEST_BPS_TOTAL)}]
 

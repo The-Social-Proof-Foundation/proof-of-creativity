@@ -8,12 +8,15 @@ Source `config:` keys shared by every adapter:
   candidates    how many items to list before ranking (default 200)
   top_fraction  share of the ranked list to keep (default 0.15)
   auto_approve  skip review for this source (default false)
+  max_assets    stop adding rows from this source once it holds this many (default: no cap)
+  queries       list of searches (or `categories` for Commons) used in turn, one per poll cycle,
+                so later polls reach works the first search never listed
 """
 
 from __future__ import annotations
 
 import math
-import os
+import time
 from typing import Any, Callable
 
 import httpx
@@ -34,8 +37,6 @@ OPENVERSE_URL = "https://api.openverse.org/v1/{media}/"
 OPENVERSE_PAGE_SIZE = 20  # Anonymous Openverse requests are capped at 20 per page.
 COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
 COMMONS_BATCH = 50
-FREESOUND_SEARCH_URL = "https://freesound.org/apiv2/search/text/"
-FREESOUND_PAGE_SIZE = 150
 ARCHIVE_SEARCH_URL = "https://archive.org/advancedsearch.php"
 ARCHIVE_METADATA_URL = "https://archive.org/metadata/{identifier}"
 ARCHIVE_DOWNLOAD_URL = "https://archive.org/download/{identifier}/{name}"
@@ -57,6 +58,17 @@ def source_settings(source: SourceConfig) -> dict[str, Any]:
 
 def _candidates(cfg: dict) -> int:
     return max(1, int(cfg.get("candidates") or DEFAULT_CANDIDATES))
+
+
+def rotating_choice(cfg: dict, list_key: str, single_key: str, default: str, now: float | None = None) -> str:
+    """The `list_key` entry for the current poll cycle, else `single_key`, else `default`."""
+    options = [str(o) for o in (cfg.get(list_key) or []) if str(o).strip()]
+    if not options:
+        value = cfg.get(single_key)
+        return default if value is None else str(value)
+    hours = float(cfg.get("poll_every_hours") or 24.0)
+    cycle = int((time.time() if now is None else now) // (hours * 3600))
+    return options[cycle % len(options)]
 
 
 def rights_class_for_license(license_code: str | None) -> str:
@@ -150,7 +162,11 @@ def parse_openverse_results(source: SourceConfig, media: str, results: list[dict
                 license_url=item.get("license_url"),
                 popularity=total - (offset + i),
                 page_url=item.get("foreign_landing_url"),
-                extra={"provider": item.get("provider") or item.get("source")},
+                extra={
+                    "provider": item.get("provider") or item.get("source"),
+                    # Openverse audio: music, sound_effect, podcast, audiobook, news, pronunciation.
+                    "audio_category": item.get("category") if media == "audio" else None,
+                },
             )
         )
     return records
@@ -161,20 +177,23 @@ def fetch_openverse(source: SourceConfig) -> list[dict]:
     media = "audio" if str(cfg.get("media") or "images").startswith("audio") else "images"
     want = _candidates(cfg)
     licenses = ",".join(cfg.get("licenses") or sorted(OPEN_LICENSES))
+    query = rotating_choice(cfg, "queries", "query", "")
+    params: dict[str, Any] = {"q": query, "license": licenses, "page_size": OPENVERSE_PAGE_SIZE}
+    if cfg.get("category"):
+        params["category"] = cfg["category"]
     records: list[dict] = []
     with _client() as client:
         page = 1
         while len(records) < want:
-            resp = client.get(
-                OPENVERSE_URL.format(media=media),
-                params={
-                    "q": cfg.get("query") or "",
-                    "license": licenses,
-                    "page_size": OPENVERSE_PAGE_SIZE,
-                    "page": page,
-                },
-            )
-            resp.raise_for_status()
+            try:
+                resp = client.get(OPENVERSE_URL.format(media=media), params={**params, "page": page})
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                # Openverse caps how deep anonymous paging goes; keep the pages already listed.
+                if not records:
+                    raise
+                logger.info("Openverse paging stopped", source_id=source.id, page=page, error=str(exc))
+                break
             results = resp.json().get("results") or []
             if not results:
                 break
@@ -220,7 +239,7 @@ def parse_commons_pages(source: SourceConfig, pages: dict) -> list[dict]:
 
 def fetch_wikimedia_commons(source: SourceConfig) -> list[dict]:
     cfg = source_settings(source)
-    category = str(cfg.get("category") or "Featured pictures on Wikimedia Commons")
+    category = rotating_choice(cfg, "categories", "category", "Featured pictures on Wikimedia Commons")
     if not category.startswith("Category:"):
         category = f"Category:{category}"
     want = _candidates(cfg)
@@ -251,68 +270,6 @@ def fetch_wikimedia_commons(source: SourceConfig) -> list[dict]:
                 break
             params.update(cont)
     return parse_commons_pages(source, pages)[:want]
-
-
-# --- Freesound -------------------------------------------------------------------------------
-
-
-def parse_freesound_results(source: SourceConfig, results: list[dict]) -> list[dict]:
-    """Popularity is download count, nudged by rating. Previews are used: originals need OAuth."""
-    records = []
-    for item in results:
-        previews = item.get("previews") or {}
-        url = previews.get("preview-hq-mp3") or previews.get("preview-lq-mp3")
-        if not url:
-            continue
-        downloads = float(item.get("num_downloads") or 0)
-        rating = float(item.get("avg_rating") or 0)
-        license_code = normalize_license(item.get("license"))
-        records.append(
-            _record(
-                source,
-                url=url,
-                media_type="audio",
-                title=item.get("name"),
-                creator_name=item.get("username"),
-                license_code=license_code,
-                license_url=item.get("license"),
-                popularity=downloads * (1 + rating / 10),
-                page_url=f"https://freesound.org/s/{item['id']}/" if item.get("id") else None,
-            )
-        )
-    return records
-
-
-def fetch_freesound(source: SourceConfig) -> list[dict]:
-    token = os.getenv("FREESOUND_API_KEY", "").strip()
-    if not token:
-        logger.warning("Freesound source skipped: FREESOUND_API_KEY is not set", source_id=source.id)
-        return []
-    cfg = source_settings(source)
-    want = _candidates(cfg)
-    records: list[dict] = []
-    with _client() as client:
-        page = 1
-        while len(records) < want:
-            resp = client.get(
-                FREESOUND_SEARCH_URL,
-                params={
-                    "query": cfg.get("query") or "",
-                    "filter": cfg.get("filter") or 'license:("Creative Commons 0" OR "Attribution")',
-                    "sort": "downloads_desc",
-                    "fields": "id,name,username,license,previews,num_downloads,avg_rating",
-                    "page_size": min(FREESOUND_PAGE_SIZE, want),
-                    "page": page,
-                    "token": token,
-                },
-            )
-            resp.raise_for_status()
-            body = resp.json()
-            records.extend(parse_freesound_results(source, body.get("results") or []))
-            if not body.get("next"):
-                break
-            page += 1
-    return records[:want]
 
 
 # --- Internet Archive (public domain collections and Vine uploads) ---------------------------
@@ -359,7 +316,7 @@ def pick_archive_file(files: list[dict], mediatype: str) -> str | None:
 
 def fetch_internet_archive(source: SourceConfig) -> list[dict]:
     cfg = source_settings(source)
-    query = cfg.get("query")
+    query = rotating_choice(cfg, "queries", "query", "")
     if not query:
         logger.warning("Internet Archive source skipped: config.query is required", source_id=source.id)
         return []
@@ -406,7 +363,6 @@ Fetcher = Callable[[SourceConfig], list[dict]]
 ADAPTERS: dict[str, tuple[Fetcher, Callable[[list[dict]], list[dict]] | None]] = {
     "openverse": (fetch_openverse, None),
     "wikimedia_commons": (fetch_wikimedia_commons, None),
-    "freesound": (fetch_freesound, None),
     "internet_archive": (fetch_internet_archive, resolve_internet_archive),
 }
 
