@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import time
+from functools import partial
 
 import structlog
 
@@ -121,10 +122,12 @@ from app.services.indexer_graphql_client import (
     PROPOSAL_STATUS_COMMUNITY_VOTING,
     PROPOSAL_STATUS_IMPLEMENTED,
     PROPOSAL_STATUS_REJECTED,
+    SignatureCheckUnavailable,
     fetch_media_asset_usages,
     fetch_poc_governance_proposals,
     fetch_post_playback_policy,
     is_media_asset_rights_proposal,
+    verify_personal_message,
 )
 from app.services.poc_utils import (
     DERIVATIVE_TARGET_WALLET,
@@ -718,6 +721,7 @@ class OracleWorker:
                 wallet_signature=str(payload.get("wallet_signature") or ""),
                 submitter=submitter,
                 content_commitment_hex=content_hex,
+                verify_on_chain=partial(verify_personal_message, self.profile),
             )
         else:
             selected = payload.get("usage_rights")
@@ -1152,14 +1156,17 @@ class OracleWorker:
             if source_access.get("walletSignature"):
                 payload["wallet_signature"] = source_access.get("walletSignature") or ""
 
-        await self._finalize_media_resolution(
-            request_id=request_id,
-            fp_hex=fp_hex,
-            content_hex=content_hex,
-            media_type=media_type,
-            submitter=submitter,
-            payload=payload,
-        )
+        try:
+            await self._finalize_media_resolution(
+                request_id=request_id,
+                fp_hex=fp_hex,
+                content_hex=content_hex,
+                media_type=media_type,
+                submitter=submitter,
+                payload=payload,
+            )
+        except SignatureCheckUnavailable as exc:
+            raise RequeueJob(str(exc), payload, delay_seconds=30) from exc
 
     async def _process_finalize_derivative(self, job: dict) -> None:
         payload = job.get("payload") or {}

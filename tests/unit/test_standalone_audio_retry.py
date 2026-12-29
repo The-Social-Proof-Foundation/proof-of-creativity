@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -55,3 +56,17 @@ async def test_retry_waits_longer_each_time():
 async def test_refused_song_is_not_requeued():
     with pytest.raises(httpx.HTTPStatusError):
         await _resolve(_http_error(403))
+
+
+@pytest.mark.asyncio
+async def test_song_is_requeued_when_the_signature_check_is_down():
+    worker = ow.OracleWorker.__new__(ow.OracleWorker)
+    worker._finalize_media_resolution = AsyncMock(side_effect=ow.SignatureCheckUnavailable("down"))
+    analysis = SimpleNamespace(media_id="m", match_scores=[])
+    with (
+        patch.object(ow, "fetch_audio_source", AsyncMock(return_value={"sourceUrl": "https://x.example/a"})),
+        patch.object(ow, "fetch_and_analyze_standalone_audio", AsyncMock(return_value=analysis)),
+        pytest.raises(ow.RequeueJob) as raised,
+    ):
+        await worker._process_resolve_media_asset(_job())
+    assert raised.value.delay_seconds == 30

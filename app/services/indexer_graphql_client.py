@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import requests
@@ -25,6 +26,28 @@ def _post_graphql(profile: NetworkProfile, query: str, variables: dict[str, Any]
     if body.get("errors"):
         logger.warning("GraphQL errors", errors=body["errors"])
     return body.get("data") or {}
+
+
+class SignatureCheckUnavailable(RuntimeError):
+    """The chain could not be asked whether a signature is valid."""
+
+
+def verify_personal_message(profile: NetworkProfile, message: bytes, signature: str, author: str) -> bool:
+    query = """
+    query($bytes: Base64!, $signature: Base64!, $author: MySoAddress!) {
+      verifySignature(bytes: $bytes, signature: $signature, intentScope: PERSONAL_MESSAGE, author: $author) {
+        success
+      }
+    }
+    """
+    variables = {"bytes": base64.b64encode(message).decode(), "signature": signature, "author": author}
+    try:
+        result = _post_graphql(profile, query, variables).get("verifySignature")
+    except (requests.RequestException, ValueError) as exc:
+        raise SignatureCheckUnavailable("signature check failed") from exc
+    if not result:
+        raise SignatureCheckUnavailable("signature check returned no result")
+    return result.get("success") is True
 
 
 def fetch_media_asset(profile: NetworkProfile, asset_id: str) -> dict[str, Any] | None:

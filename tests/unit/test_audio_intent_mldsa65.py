@@ -38,3 +38,20 @@ def test_mldsa65_signature_from_another_wallet_or_intent_is_refused():
         verify_audio_rights_intent_signature(
             intent={**INTENT, "trackId": "x"}, wallet_signature=signature, expected_owner=owner
         )
+
+
+def test_multisig_signature_is_checked_by_the_chain():
+    signature = base64.b64encode(b"\x03\x01").decode()
+    asked = []
+
+    def verify(message, given, author):
+        asked.append((message, given, author))
+        return author == "0x1"
+
+    check = {"intent": INTENT, "wallet_signature": signature, "verify_on_chain": verify}
+    verify_audio_rights_intent_signature(**check, expected_owner="0x1")
+    assert asked == [(audio_rights_intent_hash(INTENT).encode(), signature, "0x1")]
+    with pytest.raises(ValueError, match="signature is invalid"):
+        verify_audio_rights_intent_signature(**check, expected_owner="0x2")
+    with pytest.raises(ValueError, match="not supported"):
+        verify_audio_rights_intent_signature(intent=INTENT, wallet_signature=signature, expected_owner="0x1")

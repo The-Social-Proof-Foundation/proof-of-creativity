@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any
+from typing import Any, Callable
 
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
@@ -258,6 +258,8 @@ def default_rights_payload(controller: str, *, now_ms: int = 0) -> dict[str, Any
 
 
 ED25519_FLAG = 0x00
+MULTISIG_FLAG = 0x03
+ZKLOGIN_FLAG = 0x05
 MLDSA65_FLAG = 0x07
 AUDIO_INTENT_SIGNATURE_SIZES = {ED25519_FLAG: (64, 32), MLDSA65_FLAG: (3309, 1952)}
 
@@ -280,17 +282,25 @@ def _uleb128(value: int) -> bytes:
 
 
 def verify_audio_rights_intent_signature(
-    *, intent: dict[str, Any], wallet_signature: str, expected_owner: str,
+    *,
+    intent: dict[str, Any],
+    wallet_signature: str,
+    expected_owner: str,
+    verify_on_chain: Callable[[bytes, str, str], bool] | None = None,
 ) -> None:
-    """Verify the Ed25519 or ML-DSA-65 MySo personal-message signature over the frozen intent hash."""
+    """Verify the owner's MySo personal-message signature over the frozen intent hash."""
     try:
         serialized = base64.b64decode(wallet_signature, validate=True)
     except Exception as exc:
         raise ValueError("audio rights intent signature encoding is invalid") from exc
     flag = serialized[0] if serialized else None
+    if flag in (MULTISIG_FLAG, ZKLOGIN_FLAG) and verify_on_chain:
+        if not verify_on_chain(audio_rights_intent_hash(intent).encode("utf-8"), wallet_signature, expected_owner):
+            raise ValueError("audio rights intent signature is invalid")
+        return
     signature_size, public_key_size = AUDIO_INTENT_SIGNATURE_SIZES.get(flag, (0, 0))
     if not signature_size or len(serialized) != 1 + signature_size + public_key_size:
-        raise ValueError("audio rights intent requires an Ed25519 or ML-DSA-65 user signature")
+        raise ValueError("audio rights intent signature type is not supported")
     signature = serialized[1 : 1 + signature_size]
     public_key = serialized[1 + signature_size :]
     signer = "0x" + hashlib.blake2b(bytes([flag]) + public_key, digest_size=32).hexdigest()
@@ -343,6 +353,7 @@ def audio_rights_from_intent(
     wallet_signature: str,
     submitter: str,
     content_commitment_hex: str,
+    verify_on_chain: Callable[[bytes, str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """Validate the frozen user intent and return the only grants allowed for v1 catalog audio."""
     owner = _normalize_object_id(str(intent.get("ownerWalletAddress") or ""))
@@ -357,6 +368,7 @@ def audio_rights_from_intent(
         intent=intent,
         wallet_signature=wallet_signature,
         expected_owner=owner,
+        verify_on_chain=verify_on_chain,
     )
     _assert_audio_provenance_policy(intent)
     if str(intent.get("assetKind") or "") != "sound_recording":
