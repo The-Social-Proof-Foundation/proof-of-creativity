@@ -85,8 +85,11 @@ def resolve_v2_next_sequence(
 
 
 def clamp_sequence_to_tip(next_seq: int, chain_tip: int) -> int:
-    """Reset cursor when it is ahead of chain tip (e.g. after localnet restart)."""
-    if next_seq > chain_tip:
+    """Reset cursor when it is ahead of chain tip (e.g. after localnet restart).
+
+    A tip of 0 means the node did not report one (starting up, or a bad answer), not that the
+    chain restarted: rewinding then would rescan the whole chain from checkpoint 1."""
+    if chain_tip > 0 and next_seq > chain_tip:
         return 1 if chain_tip > 0 else 0
     return next_seq
 
@@ -206,7 +209,7 @@ class GrpcChainClient:
     ) -> AsyncIterator[ChainEvent]:
         tip = await client.get_chain_tip_async()
         self.last_highest_indexed_checkpoint = tip
-        if start_seq > tip:
+        if tip > 0 and start_seq > tip:
             logger.warning(
                 "Poll start ahead of chain tip — clamping",
                 network=self.network,

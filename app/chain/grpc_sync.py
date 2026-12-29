@@ -131,7 +131,14 @@ class GrpcSyncService:
             try:
                 tip = v2.get_chain_tip()
                 self.client.last_highest_indexed_checkpoint = tip
-                if start > tip:
+                if saved is None and self.profile.grpc_sync.start_checkpoint is None and tip > 0:
+                    # A first run starts at the tip: the GraphQL backfill before this already
+                    # replayed every earlier post, and the node has pruned most old checkpoints.
+                    logger.info("No saved sync cursor — starting at chain tip", network=self.network, chain_tip=tip)
+                    self.checkpoints.save(self.network, tip, stream_id=self.checkpoint_stream_id)
+                    return tip
+                # A tip of 0 is no answer, not a restarted chain; keep the cursor.
+                if tip > 0 and start > tip:
                     logger.warning(
                         "Saved checkpoint ahead of chain tip — resetting sync cursor",
                         network=self.network,

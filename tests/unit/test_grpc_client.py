@@ -97,3 +97,7 @@ def test_clamp_sequence_to_tip_resets_when_ahead():
 
 def test_clamp_sequence_to_tip_keeps_when_behind():
     assert clamp_sequence_to_tip(100, 3634) == 100
+
+
+def test_clamp_sequence_to_tip_keeps_cursor_when_tip_is_unknown():
+    assert clamp_sequence_to_tip(5_400_000, 0) == 5_400_000
