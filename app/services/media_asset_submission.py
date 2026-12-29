@@ -257,6 +257,11 @@ def default_rights_payload(controller: str, *, now_ms: int = 0) -> dict[str, Any
     }
 
 
+ED25519_FLAG = 0x00
+MLDSA65_FLAG = 0x07
+AUDIO_INTENT_SIGNATURE_SIZES = {ED25519_FLAG: (64, 32), MLDSA65_FLAG: (3309, 1952)}
+
+
 def audio_rights_intent_hash(intent: dict[str, Any]) -> str:
     canonical = json.dumps(intent, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "0x" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -277,21 +282,29 @@ def _uleb128(value: int) -> bytes:
 def verify_audio_rights_intent_signature(
     *, intent: dict[str, Any], wallet_signature: str, expected_owner: str,
 ) -> None:
-    """Verify the Ed25519 MySo personal-message signature over the frozen intent hash."""
+    """Verify the Ed25519 or ML-DSA-65 MySo personal-message signature over the frozen intent hash."""
     try:
         serialized = base64.b64decode(wallet_signature, validate=True)
     except Exception as exc:
         raise ValueError("audio rights intent signature encoding is invalid") from exc
-    if len(serialized) != 97 or serialized[0] != 0:
-        raise ValueError("audio rights intent requires an Ed25519 user signature")
-    signature = serialized[1:65]
-    public_key = serialized[65:97]
-    signer = "0x" + hashlib.blake2b(bytes([0]) + public_key, digest_size=32).hexdigest()
+    flag = serialized[0] if serialized else None
+    signature_size, public_key_size = AUDIO_INTENT_SIGNATURE_SIZES.get(flag, (0, 0))
+    if not signature_size or len(serialized) != 1 + signature_size + public_key_size:
+        raise ValueError("audio rights intent requires an Ed25519 or ML-DSA-65 user signature")
+    signature = serialized[1 : 1 + signature_size]
+    public_key = serialized[1 + signature_size :]
+    signer = "0x" + hashlib.blake2b(bytes([flag]) + public_key, digest_size=32).hexdigest()
     if _normalize_object_id(signer) != _normalize_object_id(expected_owner):
         raise ValueError("audio rights intent signature does not match its owner")
     message = audio_rights_intent_hash(intent).encode("utf-8")
     bcs_personal_message = _uleb128(len(message)) + message
     digest = hashlib.blake2b(bytes([3, 0, 0]) + bcs_personal_message, digest_size=32).digest()
+    if flag == MLDSA65_FLAG:
+        from dilithium_py.ml_dsa import ML_DSA_65
+
+        if not ML_DSA_65.verify(public_key, digest, signature, ctx=b""):
+            raise ValueError("audio rights intent signature is invalid")
+        return
     try:
         VerifyKey(public_key).verify(digest, signature)
     except BadSignatureError as exc:
