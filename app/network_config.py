@@ -59,6 +59,7 @@ class NetworkProfile(BaseModel):
     chain_writes_enabled: bool = True
     graphql_url: str = "http://127.0.0.1:9125/graphql"
     platform_package_address: str = "0x50c1"
+    dripdrop_backend_url: str = ""
     objects: dict[str, Any] = Field(default_factory=dict)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     signers: SignerConfig = Field(default_factory=SignerConfig)

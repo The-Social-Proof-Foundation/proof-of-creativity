@@ -1,9 +1,10 @@
-"""HMAC client for dripdrop-backend video source-access / analysis-complete."""
+"""Client for dripdrop-backend's private routes, signed by the oracle wallet."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
-import hmac
+import json
 import os
 import time
 import uuid
@@ -13,20 +14,30 @@ from urllib.parse import urlparse
 import httpx
 import structlog
 
+from app.network_config import active_networks, load_network_profile
+from app.services.myso_wallet import MySocialWallet, load_oracle_wallet
+from app.services.poc_admin_auth import sign_admin_message
+
 logger = structlog.get_logger()
 
 
-def _parse_key_ring(raw: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for part in (raw or "").split(","):
-        part = part.strip()
-        if not part or ":" not in part:
-            continue
-        kid, secret = part.split(":", 1)
-        kid, secret = kid.strip(), secret.strip()
-        if kid and secret:
-            out[kid] = secret
-    return out
+def oracle_message(*, network: str, path: str, payload: str, timestamp_ms: int) -> bytes:
+    return "\n".join(
+        [
+            "MySocial PoC oracle request",
+            f"network: {network}",
+            f"request: POST {path}",
+            f"body-sha256: {hashlib.sha256(payload.encode('utf-8')).hexdigest()}",
+            f"timestamp: {timestamp_ms}",
+        ]
+    ).encode("utf-8")
+
+
+def _load_wallet() -> MySocialWallet | None:
+    try:
+        return load_oracle_wallet()
+    except ValueError:
+        return None
 
 
 def extract_asset_id_from_hls(url: str, media_host: str) -> str | None:
@@ -52,34 +63,41 @@ def extract_asset_id_from_hls(url: str, media_host: str) -> str | None:
 
 class DripdropVideoClient:
     def __init__(self) -> None:
-        self.base_url = (os.getenv("DRIPDROP_BACKEND_URL") or "").rstrip("/")
+        self.network = active_networks()[0]
+        self.base_url = (
+            os.getenv("DRIPDROP_BACKEND_URL") or load_network_profile(self.network).dripdrop_backend_url
+        ).rstrip("/")
         self.media_host = (
             (os.getenv("VIDEO_MEDIA_HOST") or "media.dripdrop.social")
             .replace("https://", "")
             .replace("http://", "")
             .strip("/")
         )
-        keys = _parse_key_ring(os.getenv("VIDEO_POC_HMAC_KEYS") or "")
-        self._kid = next(iter(keys.keys()), "")
-        self._secret = keys.get(self._kid, "")
-        self.enabled = bool(self.base_url and self._kid and self._secret)
+        self._wallet = _load_wallet() if self.base_url else None
+        self.enabled = bool(self.base_url and self._wallet)
 
     def is_dripdrop_hls(self, url: str) -> bool:
         return extract_asset_id_from_hls(url, self.media_host) is not None
 
-    def _sign(self, raw_body: str) -> dict[str, str]:
-        ts = str(int(time.time()))
-        sig = hmac.new(
-            self._secret.encode("utf-8"),
-            f"{ts}.{raw_body}".encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
+    def _envelope(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self._wallet:
+            raise RuntimeError("Dripdrop client has no oracle wallet")
+        payload = json.dumps(body, separators=(",", ":"))
+        timestamp_ms = int(time.time() * 1000)
+        message = oracle_message(network=self.network, path=path, payload=payload, timestamp_ms=timestamp_ms)
         return {
-            "X-Timestamp": ts,
-            "X-Signature": sig,
-            "X-Key-Id": self._kid,
-            "Content-Type": "application/json",
+            "payload": payload,
+            "timestamp": timestamp_ms,
+            "signature": sign_admin_message(self._wallet, message),
         }
+
+    async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{self.base_url}{path}", json=self._envelope(path, body))
+            if resp.status_code >= 400:
+                logger.warning("dripdrop-backend refused a request", path=path, status=resp.status_code)
+            resp.raise_for_status()
+            return resp.json()
 
     async def source_access(
         self,
@@ -102,22 +120,7 @@ class DripdropVideoClient:
             "transactionDigest": transaction_digest,
             "eventSequence": event_sequence,
         }
-        import json
-
-        raw = json.dumps(body, separators=(",", ":"))
-        headers = self._sign(raw)
-        url = f"{self.base_url}/v1/internal/video-assets/{asset_id}/source-access"
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, content=raw, headers=headers)
-            if resp.status_code >= 400:
-                logger.warning(
-                    "source-access failed",
-                    status=resp.status_code,
-                    # never log signed URL bodies
-                    body=resp.text[:500],
-                )
-            resp.raise_for_status()
-            return resp.json()
+        return await self._post(f"/v1/internal/video-assets/{asset_id}/source-access", body)
 
     async def analysis_complete(
         self,
@@ -132,8 +135,6 @@ class DripdropVideoClient:
     ) -> dict[str, Any]:
         if not self.enabled:
             raise RuntimeError("Dripdrop video client is not configured")
-        import json
-
         body = {
             "postObjectId": post_object_id,
             "creatorWalletAddress": creator_wallet_address,
@@ -142,13 +143,7 @@ class DripdropVideoClient:
             "eventSequence": event_sequence,
             "status": status,
         }
-        raw = json.dumps(body, separators=(",", ":"))
-        headers = self._sign(raw)
-        url = f"{self.base_url}/v1/internal/video-assets/{asset_id}/analysis-complete"
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, content=raw, headers=headers)
-            resp.raise_for_status()
-            return resp.json()
+        return await self._post(f"/v1/internal/video-assets/{asset_id}/analysis-complete", body)
 
     async def audio_source_access(
         self,
@@ -159,21 +154,22 @@ class DripdropVideoClient:
         """Mint a short-lived private M4A lease for standalone audio resolution."""
         if not self.enabled:
             raise RuntimeError("Dripdrop source client is not configured")
-        import json
-
         body = {
             "contentCommitment": content_commitment,
             "resolutionRequestId": resolution_request_id,
         }
-        raw = json.dumps(body, separators=(",", ":"))
-        headers = self._sign(raw)
-        url = f"{self.base_url}/v1/internal/audio-assets/source-access"
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, content=raw, headers=headers)
-            if resp.status_code >= 400:
-                logger.warning("audio source-access failed", status=resp.status_code)
-            resp.raise_for_status()
-            return resp.json()
+        return await self._post("/v1/internal/audio-assets/source-access", body)
+
+    async def audio_resolution_failed(self, *, resolution_request_id: str, reason: str, retryable: bool) -> None:
+        body = {"resolutionRequestId": resolution_request_id, "reason": reason[:500], "retryable": retryable}
+        for attempt in range(3):
+            try:
+                await self._post("/v1/internal/audio-assets/resolution-failed", body)
+                return
+            except httpx.HTTPError as exc:
+                logger.warning("audio failure report not delivered", attempt=attempt + 1, error=str(exc))
+                if attempt < 2:
+                    await asyncio.sleep(2 * (attempt + 1))
 
 
 _client: DripdropVideoClient | None = None

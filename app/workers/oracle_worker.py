@@ -324,6 +324,7 @@ class OracleWorker:
                     )
                 else:
                     self.jobs.complete(job_id, "failed", str(exc))
+                    await self._report_audio_failure(job, exc)
                 return
             except Exception as exc:
                 if job_type not in {"claim_beneficiary", "resolve_media_asset", "resolve_post_media"} and _is_media_not_ready(exc) and attempts < max_retries:
@@ -350,6 +351,7 @@ class OracleWorker:
 
                 logger.exception("Oracle job failed", job_id=job_id, error=str(exc))
                 self.jobs.complete(job_id, "failed", str(exc))
+                await self._report_audio_failure(job, exc)
                 await event_bus.publish(
                     "post.attestation.failed",
                     {
@@ -358,6 +360,27 @@ class OracleWorker:
                         "error": str(exc),
                     },
                 )
+
+    async def _report_audio_failure(self, job: dict, exc: Exception) -> None:
+        if job.get("job_type") != "resolve_media_asset":
+            return
+        try:
+            payload = job.get("payload") or {}
+            if isinstance(payload, str):
+                import json
+
+                payload = json.loads(payload)
+            request_id = str(payload.get("request_id") or job.get("post_id") or "")
+            client = get_dripdrop_video_client()
+            if int(payload.get("media_type") or 1) != 3 or not request_id or not client.enabled:
+                return
+            await client.audio_resolution_failed(
+                resolution_request_id=request_id,
+                reason=str(exc),
+                retryable=not isinstance(exc, ValueError) or "expired" in str(exc),
+            )
+        except Exception as report_exc:
+            logger.warning("audio failure report failed", job_id=str(job.get("id")), error=str(report_exc))
 
     async def _resolve_legacy_analyze_job(self, job: dict) -> bool:
         """Old analyze jobs call a removed entry. Register the clip when the post has commitments."""
