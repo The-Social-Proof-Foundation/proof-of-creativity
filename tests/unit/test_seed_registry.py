@@ -1,7 +1,6 @@
 """Seed registry: ramp, query rotation, duplicate links, anchors and who a seeded work pays."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,7 +9,7 @@ import pytest
 
 from app.discovery.embedding_service import earlier_copy
 from app.discovery.scheduler import DiscoveryScheduler
-from app.discovery.seed_ramp import SeedRampSettings, SeedRampSnapshot, is_holding, ramp_cap, seed_allowance
+from app.discovery.seed_ramp import EMBED_QUEUE_TARGET, SeedRampSettings, SeedRampSnapshot, is_holding, seed_allowance
 from app.discovery.sources import open_media
 from app.discovery.sources.config_loader import SourceConfig
 from app.services.analysis.pipeline import payable_identity
@@ -22,45 +21,35 @@ from app.services.media_asset_submission import (
     seed_anchor_rights,
 )
 
-NOW = datetime(2026, 12, 28, tzinfo=timezone.utc)
-SETTINGS = SeedRampSettings(start=500, per_day=2000, total_target=20000, max_failure_rate=0.25)
+SETTINGS = SeedRampSettings(max_failure_rate=0.25)
 CLAIMANT = "0x" + "ab" * 32
 ORACLE = "0x" + "cd" * 32
 
 
-def _snapshot(admitted=0, first=None, recent=0, failed=0):
-    return SeedRampSnapshot(admitted=admitted, first_admitted_at=first, recent_jobs=recent, recent_failed=failed)
+def _snapshot(admitted=0, queued=0, recent=0, failed=0):
+    return SeedRampSnapshot(admitted=admitted, queued=queued, recent_jobs=recent, recent_failed=failed)
 
 
-# --- Ramp ------------------------------------------------------------------------------------
+# --- Admission ---------------------------------------------------------------------------------
 
 
-def test_ramp_starts_small_then_grows_daily_up_to_the_target():
-    assert ramp_cap(SETTINGS, None, NOW) == 500
-    assert ramp_cap(SETTINGS, NOW - timedelta(hours=23), NOW) == 500
-    assert ramp_cap(SETTINGS, NOW - timedelta(days=1), NOW) == 2500
-    assert ramp_cap(SETTINGS, NOW - timedelta(days=30), NOW) == 20000
+def test_admission_keeps_the_embed_queue_full_with_no_daily_limit():
+    assert seed_allowance(SETTINGS, _snapshot()) == EMBED_QUEUE_TARGET
+    assert seed_allowance(SETTINGS, _snapshot(admitted=50_000, queued=EMBED_QUEUE_TARGET - 20)) == 20
+    assert seed_allowance(SETTINGS, _snapshot(queued=EMBED_QUEUE_TARGET + 5)) == 0
 
 
-def test_allowance_is_what_the_cap_leaves():
-    assert seed_allowance(SETTINGS, _snapshot(), NOW) == 500
-    assert seed_allowance(SETTINGS, _snapshot(admitted=480, first=NOW), NOW) == 20
-    assert seed_allowance(SETTINGS, _snapshot(admitted=900, first=NOW), NOW) == 0
-
-
-def test_ramp_holds_on_a_high_failure_rate_once_there_are_enough_jobs():
+def test_admission_holds_on_a_high_failure_rate_once_there_are_enough_jobs():
     assert not is_holding(SETTINGS, _snapshot(recent=10, failed=9))
     assert is_holding(SETTINGS, _snapshot(recent=100, failed=30))
     assert not is_holding(SETTINGS, _snapshot(recent=100, failed=20))
-    assert seed_allowance(SETTINGS, _snapshot(first=NOW, recent=100, failed=30), NOW) == 0
+    assert seed_allowance(SETTINGS, _snapshot(recent=100, failed=30)) == 0
 
 
 def test_a_paused_import_admits_nothing():
-    paused = SeedRampSettings(start=500, per_day=2000, total_target=20000, max_failure_rate=0.25, paused=True)
-    assert seed_allowance(paused, _snapshot(), NOW) == 0
-    assert SeedRampSettings.from_row(
-        {"ramp_start": 10, "ramp_per_day": 5, "total_target": 100, "max_failure_rate": 0.5, "paused": True}
-    ).paused
+    paused = SeedRampSettings(max_failure_rate=0.25, paused=True)
+    assert seed_allowance(paused, _snapshot()) == 0
+    assert SeedRampSettings.from_row({"max_failure_rate": 0.5, "paused": True}).paused
 
 
 # --- Sources ---------------------------------------------------------------------------------
@@ -190,7 +179,7 @@ def _scheduler(repo):
 
 def test_seed_backlog_is_admitted_within_the_allowance():
     repo = MagicMock()
-    repo.seed_ramp_snapshot.return_value = _snapshot(admitted=498, first=datetime.now(timezone.utc))
+    repo.seed_ramp_snapshot.return_value = _snapshot(admitted=498, queued=EMBED_QUEUE_TARGET - 2)
     repo.seed_backlog.side_effect = lambda limit: [{"id": f"a{i}", "priority_score": 800} for i in range(limit)]
     repo.enqueue_embed_job.return_value = "job"
     assert _scheduler(repo)._admit_seed_backlog(SETTINGS) == 2
@@ -275,7 +264,7 @@ def test_requests_to_one_host_are_paced():
 def test_a_failed_source_is_retried_within_the_hour_not_next_cycle():
     repo = MagicMock()
     repo.seed_import_settings.return_value = {
-        "paused": False, "ramp_start": 0, "ramp_per_day": 0, "total_target": 0, "max_failure_rate": 1.0,
+        "paused": False, "max_failure_rate": 1.0,
     }
     repo.source_state.return_value = {"enabled": True, "trust_score": 0.8, "last_polled_at": None}
     repo.assets_needing_anchor.return_value = []

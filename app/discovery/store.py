@@ -512,7 +512,7 @@ class DiscoveryStore:
                 admitted = int(cur.fetchone()[0])
                 cur.execute(
                     """
-                    SELECT MIN(j.created_at),
+                    SELECT COUNT(*) FILTER (WHERE j.status IN ('pending', 'processing'))::int,
                            COUNT(*) FILTER (
                                WHERE j.status IN ('completed', 'failed')
                                  AND j.updated_at >= NOW() - INTERVAL '24 hours'
@@ -526,10 +526,10 @@ class DiscoveryStore:
                     WHERE j.job_type = 'embed_asset' AND a.rights_class IS NOT NULL
                     """
                 )
-                first, recent, failed = cur.fetchone()
+                queued, recent, failed = cur.fetchone()
                 return SeedRampSnapshot(
                     admitted=admitted,
-                    first_admitted_at=first,
+                    queued=int(queued or 0),
                     recent_jobs=int(recent or 0),
                     recent_failed=int(failed or 0),
                 )
@@ -567,9 +567,6 @@ class DiscoveryStore:
 
     # Editable fields of seed_import_settings and their bounds.
     IMPORT_SETTINGS = {
-        "ramp_start": (0, 100_000),
-        "ramp_per_day": (0, 100_000),
-        "total_target": (0, 1_000_000),
         "max_failure_rate": (0.0, 1.0),
         "paused": (False, True),
     }
@@ -580,8 +577,7 @@ class DiscoveryStore:
                 cur.execute("SELECT * FROM seed_import_settings WHERE id")
                 row = cur.fetchone()
                 return dict(row) if row else {
-                    "paused": False, "ramp_start": 500, "ramp_per_day": 2000,
-                    "total_target": 20000, "max_failure_rate": 0.25,
+                    "paused": False, "max_failure_rate": 0.25,
                 }
 
     def update_seed_import_settings(self, changes: dict, actor: str) -> dict:

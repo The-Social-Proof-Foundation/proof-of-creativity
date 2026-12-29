@@ -195,14 +195,11 @@ async def provision_vaults(
     return await provision_seed_vaults(network or active_networks()[0], limit)
 
 
-# --- Seed import controls (ramp, pause, per-source caps) ----------------------------------------
+# --- Seed import controls (pause, failure hold, per-source caps) --------------------------------
 
 
 class ImportSettingsUpdate(BaseModel):
     paused: bool | None = None
-    ramp_start: int | None = None
-    ramp_per_day: int | None = None
-    total_target: int | None = None
     max_failure_rate: float | None = None
 
 
@@ -214,9 +211,7 @@ class SourceControlsUpdate(BaseModel):
 
 
 def import_overview(network: str) -> dict:
-    from datetime import datetime, timezone
-
-    from app.discovery.seed_ramp import SeedRampSettings, is_holding, ramp_cap
+    from app.discovery.seed_ramp import EMBED_QUEUE_TARGET, SeedRampSettings, is_holding
 
     row = store.seed_import_settings()
     settings = SeedRampSettings.from_row(row)
@@ -225,12 +220,12 @@ def import_overview(network: str) -> dict:
         "network": network,
         "settings": {
             k: row.get(k)
-            for k in ("paused", "ramp_start", "ramp_per_day", "total_target", "max_failure_rate", "updated_by", "updated_at")
+            for k in ("paused", "max_failure_rate", "updated_by", "updated_at")
         },
         "ramp": {
             "admitted": snapshot.admitted,
-            "cap_today": ramp_cap(settings, snapshot.first_admitted_at, datetime.now(timezone.utc)),
-            "started_at": snapshot.first_admitted_at,
+            "queued": snapshot.queued,
+            "queue_target": EMBED_QUEUE_TARGET,
             "recent_jobs": snapshot.recent_jobs,
             "recent_failed": snapshot.recent_failed,
             "holding": is_holding(settings, snapshot),

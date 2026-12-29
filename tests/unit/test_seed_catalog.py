@@ -28,9 +28,7 @@ def test_catalog_item_carries_anchor_credit_and_license():
 
 
 def test_import_settings_have_bounds_for_every_editable_field():
-    assert set(DiscoveryStore.IMPORT_SETTINGS) == {
-        "ramp_start", "ramp_per_day", "total_target", "max_failure_rate", "paused",
-    }
+    assert set(DiscoveryStore.IMPORT_SETTINGS) == {"max_failure_rate", "paused"}
 
 
 def test_owners_route_trims_ids_and_caps_the_batch(monkeypatch):

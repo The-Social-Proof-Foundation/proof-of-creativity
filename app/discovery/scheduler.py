@@ -105,7 +105,7 @@ class DiscoveryScheduler:
                 asset_id, created = self._ingest_record(source, source_pk, record)
                 if created:
                     stats["assets_new"] += 1
-                # Seed rows are embedded from the backlog below, at the ramp's pace.
+                # Seed rows are embedded from the backlog in `advance`, as the queue drains.
                 if (
                     not seed
                     and embed_enabled()
@@ -120,7 +120,7 @@ class DiscoveryScheduler:
 
     def advance(self) -> dict[str, int]:
         """The quick part of a poll, run on its own every few seconds: admit seed works to
-        fingerprinting at the ramp's pace and queue on-chain registration for finished ones."""
+        fingerprinting as the embed queue drains and queue on-chain registration for finished ones."""
         stats = {"seed_admitted": 0, "anchors_queued": 0}
         if not discovery_enabled():
             return stats
@@ -168,11 +168,7 @@ class DiscoveryScheduler:
         return report
 
     def _admit_seed_backlog(self, settings: SeedRampSettings) -> int:
-        allowance = seed_allowance(
-            settings,
-            self.repo.seed_ramp_snapshot(),
-            datetime.now(timezone.utc),
-        )
+        allowance = seed_allowance(settings, self.repo.seed_ramp_snapshot())
         admitted = 0
         # One priority for every seed job: the worker then takes them in admission order.
         for asset in self.repo.seed_backlog(allowance):

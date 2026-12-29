@@ -68,11 +68,10 @@ through GraphQL. Use `scripts/seed_admin.py` to sign and send requests.
 
 `config/discovery/sources.localnet.yaml` (the default config) enables the seed sources with
 `auto_approve: true`, so nothing waits on review. Rows are embedded from one backlog, most popular
-first across sources, at the pace of the seed ramp in `seed_import_settings`: `ramp_start` (500)
-admissions on day one, `ramp_per_day` (2000) more each day, never past `total_target` (20000). The
-ramp admits nothing new while `paused`, or while more than `max_failure_rate` (0.25) of the last 24
-hours' embed jobs failed. Each source stops adding rows at its YAML `max_assets` unless staff set
-`max_assets_override`, and `queries`/`categories` rotate one per poll cycle so later polls reach new
+first across sources, with no daily limit: the scheduler keeps `EMBED_QUEUE_TARGET` (200) seed embed
+jobs waiting and admits more as they finish. It admits nothing new while `paused`, or while more
+than `max_failure_rate` (0.25) of the last 24 hours' embed jobs failed. Sources have no size cap
+unless staff set `max_assets_override` (or a YAML `max_assets`), and `queries`/`categories` rotate one per poll cycle so later polls reach new
 works. Staff change all of this from DripDrop's platform admin panel (it calls `/oracle/seed/import`).
 `scripts/run_discovery_poll_once.py --dry-run` prints what every seed source would keep without
 writing or downloading anything.
