@@ -15,6 +15,7 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException, Query
 
 from app.discovery.store import DiscoveryStore
+from app.services.media_asset_submission import SEED_PUBLIC_DOMAIN_LICENSES
 
 MAX_PAGE = 500
 
@@ -44,6 +45,8 @@ def catalog_item(row: dict) -> dict:
         "title": meta.get("title"),
         "creator_name": meta.get("creator_name"),
         "license": row.get("license"),
+        # Owned by the public-domain address: posts that use it keep all their earnings.
+        "public_domain": str(row.get("license") or "").lower() in SEED_PUBLIC_DOMAIN_LICENSES,
         "audio_category": meta.get("audio_category"),
         "license_url": meta.get("license_url"),
         "source_page_url": meta.get("source_page_url"),

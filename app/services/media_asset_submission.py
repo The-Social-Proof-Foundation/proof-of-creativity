@@ -22,6 +22,10 @@ ORIGINALITY_ORIGINAL = 1
 ORIGINALITY_DERIVATIVE = 2
 MANIFEST_BPS_TOTAL = 10_000
 
+# Mirrors social_contracts::media_asset::public_domain_owner(): owner of public-domain works.
+# No key exists for it, and no revenue split may pay it; the poster keeps that share.
+PUBLIC_DOMAIN_OWNER = "0x" + "cc".rjust(64, "0")
+
 RIGHT_REPRODUCTION = 1 << 0
 RIGHT_DERIVATIVE_WORK = 1 << 1
 RIGHT_DISTRIBUTION = 1 << 2
@@ -468,6 +472,7 @@ def verified_visual_registration_rights(
 # Licenses whose terms let anyone copy, edit and use the work commercially.
 SEED_OPEN_LICENSES = frozenset({"cc0", "pdm", "by", "by-sa"})
 SEED_ATTRIBUTION_LICENSES = frozenset({"by", "by-sa"})
+SEED_PUBLIC_DOMAIN_LICENSES = frozenset({"cc0", "pdm"})
 
 
 def seed_anchor_commitments(external_source_url: str, corpus_media_id: str) -> tuple[bytes, bytes]:
@@ -490,8 +495,8 @@ def seed_anchor_rights(
 ) -> dict[str, Any]:
     """Claims and grants for a seed work registered as its own MediaAsset.
 
-    `claimant` is the approved creator's beneficiary vault, or the unclaimed-works address until
-    the creator takes the work over through a rights dispute. Open licenses become royalty-free,
+    `claimant` is the approved creator's beneficiary vault, or PUBLIC_DOMAIN_OWNER (nobody is
+    paid) until a rights dispute names the real owner. Open licenses become royalty-free,
     irrevocable grants for every default use, with credit where the license asks for it. Any other
     license only allows social posts, non-commercial and with credit: copies can be posted, and
     composition analysis sends what they earn to the claimant.

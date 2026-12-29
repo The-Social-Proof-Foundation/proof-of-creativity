@@ -47,6 +47,8 @@ from app.services.media_asset_submission import (
     ORIGINALITY_DERIVATIVE,
     ORIGINALITY_ORIGINAL,
     MediaResolutionResult,
+    PUBLIC_DOMAIN_OWNER,
+    SEED_PUBLIC_DOMAIN_LICENSES,
     USAGE_MUSIC_SOUNDTRACK,
     USAGE_REMIX,
     build_finalize_media_asset_move_call,
@@ -56,6 +58,14 @@ from app.services.media_asset_submission import (
     seed_anchor_rights,
     usage_permitted,
     verified_visual_registration_rights,
+)
+from app.services.coverage import (
+    clip_coverage,
+    heard_seconds,
+    post_clips,
+    post_length_seconds,
+    sound_coverage,
+    weighted_share_bps,
 )
 from app.services.sound_credit import (
     credit_sounds,
@@ -891,6 +901,7 @@ class OracleWorker:
             corpus_media_id = precomputed.get("media_id")
             candidates = [(str(m), int(score)) for m, score in precomputed.get("matches") or []]
             heard = []
+            duration_s = precomputed.get("duration_s")
         else:
             media_url = str(payload.get("url") or "")
             if not media_url:
@@ -908,6 +919,7 @@ class OracleWorker:
                 platform_id=payload.get("platform_id"),
             )
             corpus_media_id = result.media_id
+            duration_s = result.duration_s
             candidates = [
                 (m.media_id, similarity_float_to_u64_percent(m.similarity_score)) for m in result.matches
             ]
@@ -960,11 +972,13 @@ class OracleWorker:
             excluded_ids=[best_asset] if best_asset else [],
         )
         # `heard_songs` is present only when a video was listened to.
-        listened = (
+        listened: dict = (
             {"sounds": sounds, "heard_songs": registered_songs(heard, find_asset=find_asset)}
             if media_type == MEDIA_TYPE_VIDEO
             else {}
         )
+        if duration_s:
+            listened["duration_s"] = float(duration_s)
         return best_asset, (str(corpus_media_id) if corpus_media_id else None), listened
 
     async def _seed_anchor_for(self, matches: list[tuple[str, int]], media_type: int) -> str | None:
@@ -1005,8 +1019,9 @@ class OracleWorker:
         return {"asset_id": asset_id}
 
     async def _register_seed_anchor(self, source: dict, corpus_media_id: str, media_type: int) -> str:
-        """Register a seeded work as its own MediaAsset, credited to its creator's vault or, until
-        the creator is approved, to the oracle wallet. Uploads that match it become derivatives."""
+        """Register a seeded work as its own MediaAsset, credited to its creator's vault or, for
+        public-domain works and unapproved creators, to PUBLIC_DOMAIN_OWNER. Uploads that match
+        it become derivatives."""
         existing = self.media_assets.find_by_corpus_media_id(self.network, corpus_media_id)
         if existing:
             return str(existing["asset_id"])
@@ -1066,17 +1081,17 @@ class OracleWorker:
         return asset_id
 
     async def _seed_claimant(self, source: dict) -> str:
+        if str(source.get("license") or "").strip().lower() in SEED_PUBLIC_DOMAIN_LICENSES:
+            return PUBLIC_DOMAIN_OWNER
         if source.get("creator_approved") and source.get("identity_hash") and source.get("primary_x_handle"):
             return await self.vault_lifecycle.beneficiaries.ensure_provisioned(
                 post_id=f"seed:{source['discovery_asset_id']}",
                 identity_hash=str(source["identity_hash"]),
                 username=str(source["primary_x_handle"]),
             )
-        # Until the creator is approved, the oracle holds the work; a rights dispute moves it to them.
-        client = self.submitter.client
-        if client is None:
-            raise RuntimeError("seed anchors need the oracle wallet; chain writes are not configured")
-        return client.wallet.get_address()
+        # Public-domain works, and works whose creator isn't approved yet, are owned by the keyless
+        # public-domain address: nobody is paid until a rights dispute names the real owner.
+        return PUBLIC_DOMAIN_OWNER
 
     async def _process_resolve_media_asset(self, job: dict) -> None:
         payload = job.get("payload") or {}
@@ -1101,20 +1116,30 @@ class OracleWorker:
                 or (payload.get("media_urls") or [None])[0]
                 or ""
             ) or None
-            source_access = await fetch_audio_source(
-                content_commitment=f"0x{content_hex.removeprefix('0x')}",
-                resolution_request_id=request_id,
-                platform_id=payload.get("platform_id"),
-                public_url=public_url,
-            )
-            source_url = str(source_access.get("sourceUrl") or "")
-            if not source_url:
-                raise MediaNotReadyError("audio-source-lease", message="audio source lease missing URL")
-            analysis = await fetch_and_analyze_standalone_audio(
-                source_url=source_url,
-                content_commitment_hex=content_hex,
-                observed_fingerprint_commitment_hex=fp_hex,
-            )
+            try:
+                source_access = await fetch_audio_source(
+                    content_commitment=f"0x{content_hex.removeprefix('0x')}",
+                    resolution_request_id=request_id,
+                    platform_id=payload.get("platform_id"),
+                    public_url=public_url,
+                )
+                source_url = str(source_access.get("sourceUrl") or "")
+                if not source_url:
+                    raise MediaNotReadyError("audio-source-lease", message="audio source lease missing URL")
+                analysis = await fetch_and_analyze_standalone_audio(
+                    source_url=source_url,
+                    content_commitment_hex=content_hex,
+                    observed_fingerprint_commitment_hex=fp_hex,
+                )
+            except Exception as exc:
+                if not _is_media_not_ready(exc):
+                    raise
+                attempts = int(job.get("attempts") or 1)
+                raise RequeueJob(
+                    "audio source is not ready",
+                    payload,
+                    delay_seconds=min(120, 15 * (2 ** max(0, attempts - 1))),
+                ) from exc
             payload["_registration_similarity"] = {
                 "media_id": analysis.media_id,
                 "matches": list(analysis.match_scores),
@@ -1655,6 +1680,7 @@ class OracleWorker:
             "usage_paused": bool(chain.get("future_usage_paused")),
             "sounds": list(metadata.get("sounds") or []),
             "heard_songs": metadata.get("heard_songs"),
+            "duration_s": metadata.get("duration_s"),
         }
 
     async def _compose_post(
@@ -1704,6 +1730,9 @@ class OracleWorker:
         owner = post_owner(post) or (str(payload.get("submitter") or "") or None)
         cfg = self.submitter.get_poc_config()
         self.config_cache.set(self.network, cfg)
+
+        clips = post_clips(states, own_clips)
+        post_length = post_length_seconds(clips)
 
         asset_inputs: list[AssetVersionInput] = []
         manifest_entries: list[AssetVersionInput] = []
@@ -1762,7 +1791,12 @@ class OracleWorker:
             share_bps = 0
             if heard or (usage_class == USAGE_MUSIC_SOUNDTRACK and asset_id in heard_sections):
                 source_creator = _first_address(state["beneficiaries"]) or _first_address(state["creators"])
-                if source_creator and not addresses_equal(source_creator, owner) and not state["usage_paused"]:
+                if (
+                    source_creator
+                    and not addresses_equal(source_creator, owner)
+                    and not addresses_equal(source_creator, PUBLIC_DOMAIN_OWNER)
+                    and not state["usage_paused"]
+                ):
                     share_bps = (
                         soundtrack_license_bps(state["usage_grants"])
                         if media_type == MEDIA_TYPE_AUDIO
@@ -1780,13 +1814,32 @@ class OracleWorker:
                 ):
                     # Exact-fingerprint link straight to someone else's asset.
                     source_creator = _first_address(state["beneficiaries"]) or _first_address(state["creators"])
-                if source_creator and not addresses_equal(source_creator, owner):
+                if addresses_equal(source_creator, PUBLIC_DOMAIN_OWNER):
+                    reasoning_parts.append(f"asset {asset_id} is public domain; no redirect")
+                elif source_creator and not addresses_equal(source_creator, owner):
                     beneficiary = source_creator
                     share_bps = redirect_share_bps(
                         cfg,
                         license_compensation_bps=state["license_compensation_bps"],
                     )
                     reasoning_parts.append(f"asset {asset_id} derives from work by {source_creator}")
+
+            if share_bps > 0:
+                if asset_id in heard_sections:
+                    coverage = sound_coverage(heard_sections[asset_id], post_length)
+                    covered = heard_seconds(heard_sections[asset_id]) if post_length else None
+                elif usage_class == USAGE_MUSIC_SOUNDTRACK:
+                    # A declared soundtrack plays under the whole post.
+                    coverage, covered = 1.0, None
+                elif asset_id in own_clips:
+                    coverage = clip_coverage(state, clips, post_length)
+                    covered = float(state.get("duration_s") or 0) if post_length else None
+                else:
+                    coverage, covered = 1.0, None
+                share_bps = weighted_share_bps(share_bps, coverage, covered)
+                reasoning_parts.append(f"asset {asset_id} covers {coverage:.0%} of the post")
+                if share_bps == 0:
+                    beneficiary = None
 
             asset_inputs.append(
                 AssetVersionInput(

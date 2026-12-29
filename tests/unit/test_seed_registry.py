@@ -16,6 +16,7 @@ from app.services.analysis.pipeline import payable_identity
 from app.services.media_asset_submission import (
     CLAIM_TYPE_AUTHORSHIP,
     DEFAULT_VISUAL_USAGES,
+    PUBLIC_DOMAIN_OWNER,
     USAGE_SOCIAL_POST,
     seed_anchor_commitments,
     seed_anchor_rights,
@@ -140,10 +141,10 @@ def _worker():
     return worker
 
 
-def test_unapproved_seed_creator_gets_nothing_and_the_oracle_holds_the_work():
+def test_unapproved_seed_creator_gets_nothing_and_the_public_domain_owner_holds_the_work():
     worker = _worker()
     source = {"discovery_asset_id": "a", "creator_approved": False, "identity_hash": "h", "primary_x_handle": "ann"}
-    assert asyncio.run(worker._seed_claimant(source)) == ORACLE
+    assert asyncio.run(worker._seed_claimant(source)) == PUBLIC_DOMAIN_OWNER
     worker.vault_lifecycle.beneficiaries.ensure_provisioned.assert_not_called()
 
 
@@ -153,11 +154,23 @@ def test_approved_seed_creator_is_credited_through_their_vault():
     assert asyncio.run(worker._seed_claimant(source)) == CLAIMANT
 
 
-def test_anchoring_needs_the_oracle_wallet():
+def test_public_domain_seed_is_never_credited_to_a_vault():
+    worker = _worker()
+    source = {
+        "discovery_asset_id": "a",
+        "license": "cc0",
+        "creator_approved": True,
+        "identity_hash": "h",
+        "primary_x_handle": "ann",
+    }
+    assert asyncio.run(worker._seed_claimant(source)) == PUBLIC_DOMAIN_OWNER
+    worker.vault_lifecycle.beneficiaries.ensure_provisioned.assert_not_called()
+
+
+def test_seeding_never_uses_the_oracle_wallet():
     worker = _worker()
     worker.submitter = SimpleNamespace(client=None)
-    with pytest.raises(RuntimeError, match="oracle wallet"):
-        asyncio.run(worker._seed_claimant({"discovery_asset_id": "a", "creator_approved": False}))
+    assert asyncio.run(worker._seed_claimant({"discovery_asset_id": "a", "creator_approved": False})) == PUBLIC_DOMAIN_OWNER
 
 
 def test_a_match_alone_never_pays_a_seeded_works_creator():

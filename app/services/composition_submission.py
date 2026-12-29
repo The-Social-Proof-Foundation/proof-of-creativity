@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.services.media_asset_submission import MANIFEST_BPS_TOTAL
+from app.services.media_asset_submission import MANIFEST_BPS_TOTAL, PUBLIC_DOMAIN_OWNER
 from app.services.myso_client import (
     _clock_object_id,
     _move_option_address,
@@ -101,7 +101,12 @@ def build_revenue_manifest(
     if max_embedded_asset_redirect_bps is not None:
         cap = min(int(max_embedded_asset_redirect_bps), MANIFEST_BPS_TOTAL)
 
-    positive = [e for e in entries if int(e.share_bps) > 0]
+    # Public-domain works are never paid; their share stays with the owner (poster) entry.
+    positive = [
+        e
+        for e in entries
+        if int(e.share_bps) > 0 and not (e.beneficiary and _normalize_object_id(e.beneficiary) == PUBLIC_DOMAIN_OWNER)
+    ]
     if not positive:
         return {"entries": []}
 

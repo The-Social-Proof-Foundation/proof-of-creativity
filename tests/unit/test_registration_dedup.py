@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,6 +12,7 @@ from app.services.decision_engine import redirect_share_bps
 from app.services.media_asset_submission import (
     ORIGINALITY_DERIVATIVE,
     ORIGINALITY_ORIGINAL,
+    PUBLIC_DOMAIN_OWNER,
     verified_visual_registration_rights,
 )
 from app.services.myso_client import _normalize_object_id as norm
@@ -194,7 +194,7 @@ def test_manifest_caps_source_share_and_owner_takes_rest():
 
 
 ANCHOR = "0x" + "a1" * 32
-UNCLAIMED = "0x" + "cd" * 32  # the oracle wallet
+UNCLAIMED = PUBLIC_DOMAIN_OWNER
 
 
 def _resolved(asset_id: str) -> dict:
@@ -209,7 +209,6 @@ async def test_seeded_work_is_registered_first_and_the_upload_becomes_its_deriva
     monkeypatch.setattr(ow.asyncio, "sleep", AsyncMock())
     rows: dict[str, dict] = {}
     worker = make_worker(rows, analysis=_analysis(matches=[_match("disc-seed", 0.99)]))
-    worker.submitter.client = SimpleNamespace(wallet=SimpleNamespace(get_address=lambda: UNCLAIMED))
     worker.provenance.get_embedding_provenance.side_effect = lambda mid: (
         {"corpus_scope": "discovered", "discovery_asset_id": "d1"} if mid == "disc-seed" else None
     )
@@ -251,7 +250,6 @@ async def test_anchor_job_registers_an_open_seed_work(monkeypatch):
     monkeypatch.setattr(ow.asyncio, "sleep", AsyncMock())
     rows: dict[str, dict] = {}
     worker = make_worker(rows)
-    worker.submitter.client = SimpleNamespace(wallet=SimpleNamespace(get_address=lambda: UNCLAIMED))
     worker.discovery.match_rights.return_value = {
         "discovery_asset_id": "d2",
         "seed": True,

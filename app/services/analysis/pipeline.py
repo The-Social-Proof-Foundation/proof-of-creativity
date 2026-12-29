@@ -13,6 +13,7 @@ from app.core.utils import cleanup_temp_file, new_media_id
 from app.db.discovery_repository import ProvenanceHitRepository
 from app.db.oracle_repository import MediaPostLinkRepository
 from app.discovery.confidence import passes_off_network_thresholds
+from app.discovery.embedding_service import media_duration_seconds
 from app.discovery.store import DiscoveryStore
 from app.discovery.tiktok import verified_wallet_for_tiktok_handle
 from app.models.similarity import MediaMatch
@@ -69,6 +70,8 @@ class AnalysisResult:
     discovery_asset_id: str | None = None
     matched_x_handle: str | None = None
     matched_tiktok_handle: str | None = None
+    # Length of a video or audio upload; composition weighs each clip's share by it.
+    duration_s: float | None = None
 
 
 class AnalysisService:
@@ -132,6 +135,11 @@ class AnalysisService:
                 sounds = video_analysis.sounds
             else:
                 matches = await detect_image_similarity(path, media_id)
+            duration_s = (
+                await asyncio.to_thread(media_duration_seconds, path)
+                if media_type in (MEDIA_TYPE_VIDEO, MEDIA_TYPE_AUDIO)
+                else None
+            )
 
             self.links.link(network, post_id, media_id, media_url=media_url, media_index=media_index)
 
@@ -237,6 +245,7 @@ class AnalysisService:
                 discovery_asset_id=str(discovery_asset_id) if discovery_asset_id else None,
                 matched_x_handle=matched_x_handle,
                 matched_tiktok_handle=matched_tiktok_handle,
+                duration_s=duration_s,
             )
             if needs_review:
                 await event_bus.publish(
