@@ -701,14 +701,18 @@ class DiscoveryStore:
         )
     """
 
-    def reusable_catalog(self, *, network: str, after: tuple[datetime, str] | None, limit: int) -> list[dict]:
+    def reusable_catalog(
+        self, *, network: str, after: tuple[datetime, str] | None, limit: int, newest_first: bool = False
+    ) -> list[dict]:
         """Seed works others may repost and that are registered on `network`: open license,
         fingerprinted, not a copy of another row. Ordered by (updated_at, id) for incremental sync;
-        registering a work's anchor touches `updated_at`, so the work appears once it can be used."""
+        registering a work's anchor touches `updated_at`, so the work appears once it can be used.
+        `newest_first` walks the same order backwards, for display."""
+        direction, past = ("DESC", "<") if newest_first else ("ASC", ">")
         params: list[Any] = [network]
         cursor_sql = ""
         if after is not None:
-            cursor_sql = "AND (a.updated_at, a.id) > (%s, %s::uuid)"
+            cursor_sql = f"AND (a.updated_at, a.id) {past} (%s, %s::uuid)"
             params += [after[0], after[1]]
         params.append(limit)
         with get_db_connection() as conn:
@@ -724,7 +728,7 @@ class DiscoveryStore:
                     LEFT JOIN discovery_sources s ON s.id = a.source_id
                     WHERE {self._REUSABLE}
                       {cursor_sql}
-                    ORDER BY a.updated_at, a.id
+                    ORDER BY a.updated_at {direction}, a.id {direction}
                     LIMIT %s
                     """,
                     params,

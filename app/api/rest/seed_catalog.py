@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -60,10 +61,13 @@ async def list_catalog(
     cursor: str | None = Query(default=None, description="next_cursor from the previous page"),
     limit: int = Query(default=200, ge=1, le=MAX_PAGE),
     network: str | None = Query(default=None),
+    order: Literal["asc", "desc"] = Query(default="asc", description="desc lists the newest first"),
 ):
     from app.api.rest.routes import _network_param
 
-    rows = DiscoveryStore().reusable_catalog(network=_network_param(network), after=_cursor(cursor), limit=limit)
+    rows = DiscoveryStore().reusable_catalog(
+        network=_network_param(network), after=_cursor(cursor), limit=limit, newest_first=order == "desc"
+    )
     next_cursor = None
     if len(rows) == limit:
         last = rows[-1]

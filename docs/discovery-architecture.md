@@ -97,7 +97,7 @@ Every reusable seed work (open license, fingerprinted, not a copy) is registered
 itself: each discovery poll queues up to 25 `anchor_seed_asset` oracle jobs per network, most
 popular first, unless the import is paused. `GET /oracle/seed/catalog?cursor=&limit=&network=` is
 public and read-only: it lists the registered works with their `anchor_asset_id`, title, creator,
-license and source page, in `(updated_at, id)` order.
+license and source page, in `(updated_at, id)` order. Add `order=desc` for newest first.
 
 Any platform reposts a work with an ordinary post that lists `anchor_asset_id` in
 `create_post(media_asset_ids)`. PoC reads the post from the chain like any other and runs

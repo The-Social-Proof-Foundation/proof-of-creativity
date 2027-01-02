@@ -48,3 +48,34 @@ def test_owners_route_trims_ids_and_caps_the_batch(monkeypatch):
     assert seen["ids"][:2] == ["a", "b"]
     assert len(seen["ids"]) == seed_catalog.MAX_OWNER_IDS
     assert result["owners"][0]["vault_username"] == "x_ann"
+
+
+def test_catalog_order_reverses_both_the_sort_and_the_cursor(monkeypatch):
+    from contextlib import contextmanager
+
+    from app.discovery import store
+
+    queries = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            queries.append(" ".join(sql.split()))
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        @contextmanager
+        def cursor(self, **_):
+            yield Cursor()
+
+    @contextmanager
+    def connection():
+        yield Connection()
+
+    monkeypatch.setattr(store, "get_db_connection", connection)
+    after = (datetime(2026, 12, 28, tzinfo=timezone.utc), "0575a975-a7d4-4301-ba69-0bea456a80c6")
+    for newest_first in (False, True):
+        DiscoveryStore().reusable_catalog(network="testnet", after=after, limit=5, newest_first=newest_first)
+    assert "(a.updated_at, a.id) > (" in queries[0] and "a.updated_at ASC, a.id ASC" in queries[0]
+    assert "(a.updated_at, a.id) < (" in queries[1] and "a.updated_at DESC, a.id DESC" in queries[1]
